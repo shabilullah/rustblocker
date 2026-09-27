@@ -123,11 +123,24 @@ enum ForwardAttemptError {
     Response(anyhow::Error),
 }
 
+/// EDNS buffer advertised to upstreams, independent of what the client asked
+/// for. Asking with the client's own buffer makes the upstream truncate and
+/// forces a per-query TCP dial upstream; asking with 1232, the largest payload
+/// safe from IP fragmentation, lets us receive the whole answer and truncate
+/// per client ourselves.
+const UPSTREAM_EDNS_PAYLOAD: u16 = 1232;
+
 #[derive(Clone)]
 struct UpstreamClient {
     udp: RawDnsClient,
     address: SocketAddr,
     timeout: Duration,
+    /// Held so the TCP retry's background task survives. hickory's runtime
+    /// handle owns the `JoinSet` its background tasks are spawned into, and
+    /// dropping the last handle aborts them; a per-query
+    /// `TokioRuntimeProvider::default()` is dropped with the call and cancels
+    /// the retry before it connects.
+    provider: TokioRuntimeProvider,
 }
 
 impl UpstreamClient {
@@ -143,7 +156,7 @@ impl UpstreamClient {
             None,
             self.timeout,
             Some(32),
-            TokioRuntimeProvider::default(),
+            self.provider.clone(),
         )
         .await?;
         tcp.send(request).first_answer().await
@@ -212,13 +225,15 @@ impl ParallelForwarder {
                 .parse()
                 .with_context(|| format!("Invalid upstream IP: {}", upstream.address))?;
             let address = SocketAddr::new(ip, upstream.port.unwrap_or(53));
-            let udp = UdpClientStream::builder(address, TokioRuntimeProvider::default())
+            let provider = TokioRuntimeProvider::default();
+            let udp = UdpClientStream::builder(address, provider.clone())
                 .with_timeout(Some(timeout))
                 .exchange();
             clients.push(UpstreamClient {
                 udp,
                 address,
                 timeout,
+                provider,
             });
             addresses.push(address.to_string());
             debug!("Added upstream resolver: {}", address);
@@ -330,7 +345,7 @@ impl ParallelForwarder {
         let upstream_request = upstream_request(
             request.metadata,
             query.original().clone(),
-            request.edns.clone(),
+            request.edns.as_ref(),
         );
 
         debug!(
@@ -640,15 +655,22 @@ fn downstream_message(
     message.metadata.id = request_id;
     match (client_edns, &mut message.edns) {
         (Some(client_edns), Some(upstream_edns)) => {
-            upstream_edns
-                .set_max_payload(upstream_edns.max_payload().min(client_edns.max_payload()));
+            // The payload an upstream advertises describes what *it* can
+            // receive, which says nothing about this client. Taking the minimum
+            // capped replies at Quad9's 512 while Cloudflare's 1232 passed, so
+            // the answer depended on which upstream won the race. The buffer
+            // that matters here is the client's, clamped to the RFC 6891
+            // minimum.
+            upstream_edns.set_max_payload(client_edns.max_payload().max(512));
         }
-        (Some(_), None) => {
+        (Some(client_edns), None) => {
             // RFC 6891 §6.1.1: an OPT in the request requires one in the
             // response. Upstreams that drop EDNS would otherwise make us relay
             // a plain response to an EDNS client.
             let mut edns = Edns::new();
-            edns.set_version(0).set_max_payload(512);
+            edns.set_version(0)
+                .set_max_payload(client_edns.max_payload().max(512))
+                .set_dnssec_ok(client_edns.flags().dnssec_ok);
             message.edns = Some(edns);
         }
         (None, _) => message.edns = None,
@@ -659,20 +681,27 @@ fn downstream_message(
 fn upstream_request(
     metadata: hickory_proto::op::Metadata,
     query: hickory_proto::op::Query,
-    edns: Option<hickory_proto::op::Edns>,
+    client_edns: Option<&hickory_proto::op::Edns>,
 ) -> DnsRequest {
     let mut message = Message::query();
     message.metadata = metadata;
     message.queries.push(query);
-    message.edns = edns;
+
+    // Always ask with EDNS and our own payload size, never the client's: a
+    // 512-byte client would otherwise make the upstream truncate and force a
+    // TCP dial per query. The client's DO bit still decides whether we need
+    // DNSSEC records at all.
+    let mut edns = Edns::new();
+    let dnssec_ok = client_edns.is_some_and(|edns| edns.flags().dnssec_ok);
+    edns.set_version(0)
+        .set_max_payload(UPSTREAM_EDNS_PAYLOAD)
+        .set_dnssec_ok(dnssec_ok);
+    message.edns = Some(edns);
 
     let mut options = DnsRequestOptions::default();
-    options.use_edns = message.edns.is_some();
-    options.edns_payload_len = message.max_payload();
-    options.edns_set_dnssec_ok = message
-        .edns
-        .as_ref()
-        .is_some_and(|edns| edns.flags().dnssec_ok);
+    options.use_edns = true;
+    options.edns_payload_len = UPSTREAM_EDNS_PAYLOAD;
+    options.edns_set_dnssec_ok = dnssec_ok;
     options.recursion_desired = message.metadata.recursion_desired;
     DnsRequest::new(message, options)
 }
@@ -766,15 +795,77 @@ mod tests {
         edns.set_max_payload(1232).set_dnssec_ok(true);
         let metadata = request_metadata(true);
 
-        let forwarded = upstream_request(metadata, query.clone(), Some(edns.clone()));
+        let forwarded = upstream_request(metadata, query.clone(), Some(&edns));
 
         assert_eq!(forwarded.queries, vec![query]);
         assert!(forwarded.metadata.recursion_desired);
         assert!(forwarded.metadata.checking_disabled);
-        assert_eq!(forwarded.edns, Some(edns));
+        let forwarded_edns = forwarded
+            .edns
+            .as_ref()
+            .expect("upstream query carries an OPT");
+        assert_eq!(forwarded_edns.max_payload(), 1232);
+        assert_eq!(forwarded_edns.version(), 0);
+        assert!(forwarded_edns.flags().dnssec_ok);
         assert!(forwarded.options().use_edns);
         assert_eq!(forwarded.options().edns_payload_len, 1232);
         assert!(forwarded.options().edns_set_dnssec_ok);
+    }
+
+    #[test]
+    fn upstream_request_ignores_the_client_buffer_size() {
+        // A 512-byte client must still be resolved with a 1232-byte upstream
+        // query, otherwise the upstream truncates and every large answer needs
+        // a TCP dial upstream.
+        let query = Query::query(Name::from_ascii("example.com.").unwrap(), RecordType::TXT);
+        let mut client_edns = Edns::new();
+        client_edns.set_max_payload(512);
+
+        let forwarded = upstream_request(request_metadata(false), query, Some(&client_edns));
+
+        assert_eq!(
+            forwarded.edns.as_ref().map(Edns::max_payload),
+            Some(1232),
+            "upstream buffer must not be the client's"
+        );
+        assert_eq!(forwarded.options().edns_payload_len, 1232);
+        assert!(!forwarded.options().edns_set_dnssec_ok);
+    }
+
+    #[test]
+    fn upstream_request_uses_edns_even_when_client_did_not() {
+        let query = Query::query(Name::from_ascii("example.com.").unwrap(), RecordType::A);
+
+        let forwarded = upstream_request(request_metadata(false), query, None);
+
+        let edns = forwarded
+            .edns
+            .as_ref()
+            .expect("upstream query carries an OPT even for a no-EDNS client");
+        assert_eq!(edns.max_payload(), 1232);
+        assert!(!edns.flags().dnssec_ok);
+        assert!(forwarded.options().use_edns);
+    }
+
+    #[test]
+    fn downstream_message_ignores_the_upstream_buffer() {
+        // Quad9 advertises 512 in its responses even when asked with 1232.
+        // Taking the minimum used to cap the client's reply at 512 depending on
+        // which upstream won the race.
+        let mut message = Message::response(99, hickory_proto::op::OpCode::Query);
+        let mut upstream_edns = Edns::new();
+        upstream_edns.set_max_payload(512);
+        message.edns = Some(upstream_edns);
+        let mut client_edns = Edns::new();
+        client_edns.set_max_payload(1232);
+
+        let response = downstream_message(message, 7, Some(&client_edns));
+
+        assert_eq!(
+            response.edns.as_ref().map(Edns::max_payload),
+            Some(1232),
+            "the client's buffer decides, not the upstream's"
+        );
     }
 
     #[test]

@@ -149,6 +149,8 @@ Queries in any class other than `IN` are answered `REFUSED` locally and are neve
 
 EDNS (RFC 6891) is handled locally rather than relayed. A query whose OPT advertises a version above 0 is answered `BADVERS` (full rcode 16) by RustBlocker itself, so the verdict cannot depend on which upstream wins the forward race — Cloudflare ignores an unknown version and answers normally, Quad9 returns BADVERS. Every locally generated response (rewrite, sinkhole, `REFUSED`, `FORMERR`, `SERVFAIL`, `BADVERS`) echoes an OPT with version 0, the client's advertised payload (minimum 512) and the DO bit copied back, as §6.1.1 and §6.2.6 require.
 
+Upstream queries always advertise RustBlocker's own 1232 byte buffer, never the client's, so an upstream never truncates on a client's behalf: the whole answer comes back and RustBlocker truncates per client. A 512 byte client gets `TC=1` within 512 bytes and the full answer when it retries over TCP, while a client that sends no OPT at all gets the RFC 1035 cap of 512 bytes and no OPT back.
+
 ## Network Access Control
 
 RustBlocker has two layers of network access control:

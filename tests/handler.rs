@@ -9,14 +9,18 @@
 mod common;
 
 use common::{
-    MockResponseHandler, make_handler, make_request, make_request_with_class,
-    make_request_with_edns,
+    MockResponseHandler, make_handler, make_handler_forwarding_to, make_request,
+    make_request_with_class, make_request_with_edns, make_request_without_edns,
 };
 use hickory_net::runtime::TokioTime;
-use hickory_proto::op::ResponseCode;
+use hickory_proto::op::{Message, OpCode, ResponseCode};
+use hickory_proto::rr::rdata::TXT;
 use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
-use hickory_proto::rr::{DNSClass, Name, RData, RecordType};
+use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_server::server::RequestHandler;
+use parking_lot::Mutex;
+use std::net::SocketAddr;
+use std::sync::Arc;
 
 /// Drive the handler: send a query, return (response_code, answer_count,
 /// authority_count). The mock is Arc-backed, so passing a clone into
@@ -363,4 +367,166 @@ async fn local_responses_echo_the_request_opt() {
         Some(0),
         "REFUSED must echo an OPT with version 0"
     );
+}
+
+// --- Forwarding path: EDNS buffer handling (audit A07) ---
+
+/// What the fake upstream saw on the last query it received.
+#[derive(Clone, Copy, Debug)]
+struct UpstreamView {
+    edns_payload: Option<u16>,
+    dnssec_ok: bool,
+}
+
+/// Bind a fake upstream on an ephemeral port. It answers every query with a
+/// ~680 byte TXT RRset, which is larger than a 512 byte client buffer but well
+/// under the 1232 bytes the forwarder should be asking with. Like a real
+/// resolver it truncates when the request's advertised buffer cannot hold the
+/// answer, so a forwarder that forwards the client's small buffer would relay
+/// TC=1 and never see the records.
+async fn spawn_txt_upstream() -> (SocketAddr, Arc<Mutex<Option<UpstreamView>>>) {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake upstream");
+    let address = socket.local_addr().expect("fake upstream address");
+    let seen = Arc::new(Mutex::new(None));
+    let seen_task = seen.clone();
+
+    tokio::spawn(async move {
+        let mut buf = vec![0_u8; 4096];
+        while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+            let Ok(request) = Message::from_vec(&buf[..len]) else {
+                continue;
+            };
+            let edns_payload = request.edns.as_ref().map(|edns| edns.max_payload());
+            let dnssec_ok = request
+                .edns
+                .as_ref()
+                .is_some_and(|edns| edns.flags().dnssec_ok);
+            *seen_task.lock() = Some(UpstreamView {
+                edns_payload,
+                dnssec_ok,
+            });
+
+            let mut response = Message::response(request.metadata.id, OpCode::Query);
+            response.metadata.recursion_desired = request.metadata.recursion_desired;
+            response.metadata.recursion_available = true;
+            for query in request.queries.iter() {
+                response.queries.push(query.clone());
+            }
+            let name = response
+                .queries
+                .first()
+                .map(|query| query.name().clone())
+                .unwrap_or_else(Name::root);
+            for index in 0..3 {
+                response.answers.push(Record::from_rdata(
+                    name.clone(),
+                    60,
+                    RData::TXT(TXT::new(vec![format!("{index}{}", "x".repeat(200))])),
+                ));
+            }
+            let mut edns = hickory_proto::op::Edns::new();
+            edns.set_version(0).set_max_payload(1232);
+            response.edns = Some(edns);
+
+            let full = response.to_vec().expect("encode fake answer");
+            let advertised = edns_payload.unwrap_or(512);
+            let wire = if advertised < full.len() as u16 {
+                response.answers.clear();
+                response.metadata.truncation = true;
+                response.to_vec().expect("encode truncated answer")
+            } else {
+                full
+            };
+            let _ = socket.send_to(&wire, peer).await;
+        }
+    });
+
+    (address, seen)
+}
+
+async fn forward_probe(
+    handler: &rustblocker::handler::DnsBlockerHandler,
+    request: hickory_server::server::Request,
+) -> (bool, usize, Option<u16>, usize) {
+    let mock = MockResponseHandler::new();
+    let _ = handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+    let message = mock.message();
+    (
+        message.metadata.truncation,
+        message.answers.len(),
+        message.edns.as_ref().map(|edns| edns.max_payload()),
+        message.to_vec().expect("re-encode").len(),
+    )
+}
+
+#[tokio::test]
+async fn forwarded_big_answer_is_truncated_for_a_small_client_buffer() {
+    let (upstream, seen) = spawn_txt_upstream().await;
+    let (handler, _) = make_handler_forwarding_to(upstream, &[], &[], &[]);
+
+    // Client advertises 512 bytes: it must get TC=1 within 512 bytes, and the
+    // upstream must still have been asked with our own 1232 byte buffer.
+    let (truncated, answers, payload, len) = forward_probe(
+        &handler,
+        make_request_with_edns("big.example.com", RecordType::TXT, 0, 512, false),
+    )
+    .await;
+    assert!(truncated, "a 680 byte answer cannot fit a 512 byte buffer");
+    // hickory drops the records that do not fit and sets TC; it truncates
+    // mid-RRset, so any number below the full three can remain.
+    assert!(answers < 3, "the full RRset cannot fit: {answers} records");
+    assert!(len <= 512, "reply must stay within the advertised buffer");
+    assert_eq!(payload, Some(512), "response echoes the client's buffer");
+    let view = seen.lock().expect("upstream was queried");
+    assert_eq!(
+        view.edns_payload,
+        Some(1232),
+        "upstream must be asked with our buffer, not the client's"
+    );
+    assert!(!view.dnssec_ok, "DO is not set when the client did not ask");
+}
+
+#[tokio::test]
+async fn forwarded_big_answer_survives_a_large_client_buffer() {
+    let (upstream, seen) = spawn_txt_upstream().await;
+    let (handler, _) = make_handler_forwarding_to(upstream, &[], &[], &[]);
+
+    let (truncated, answers, payload, len) = forward_probe(
+        &handler,
+        make_request_with_edns("big.example.com", RecordType::TXT, 0, 1232, true),
+    )
+    .await;
+    assert!(!truncated, "680 bytes fit a 1232 byte buffer");
+    assert_eq!(answers, 3, "the whole RRset arrives");
+    assert!(len > 512, "answer is genuinely larger than 512 bytes");
+    assert_eq!(payload, Some(1232));
+    let view = seen.lock().expect("upstream was queried");
+    assert_eq!(view.edns_payload, Some(1232));
+    assert!(view.dnssec_ok, "DO is forwarded upstream");
+}
+
+#[tokio::test]
+async fn no_edns_client_gets_no_opt_and_a_512_cap() {
+    let (upstream, seen) = spawn_txt_upstream().await;
+    let (handler, _) = make_handler_forwarding_to(upstream, &[], &[], &[]);
+
+    let (truncated, _, payload, len) = forward_probe(
+        &handler,
+        make_request_without_edns("big.example.com", RecordType::TXT),
+    )
+    .await;
+    assert!(truncated, "RFC 1035 caps a no-EDNS reply at 512 bytes");
+    assert!(len <= 512);
+    assert_eq!(payload, None, "no OPT may be sent to a no-EDNS client");
+    let view = seen.lock().expect("upstream was queried");
+    assert_eq!(
+        view.edns_payload,
+        Some(1232),
+        "even a no-EDNS client is resolved with our 1232 byte query"
+    );
+    assert!(!view.dnssec_ok);
 }

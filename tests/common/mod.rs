@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hickory_net::NetError;
-use hickory_proto::op::{Message, MessageType, OpCode, Query};
+use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{DNSClass, Name, RecordType};
 use hickory_proto::serialize::binary::BinEncoder;
 use hickory_server::net::xfer::Protocol;
@@ -105,8 +105,13 @@ impl ResponseHandler for MockResponseHandler {
             impl Iterator<Item = &'a hickory_proto::rr::Record> + Send + 'a,
         >,
     ) -> Result<ResponseInfo, NetError> {
+        // Mirror hickory-server's UDP encoding: cap at the payload the response
+        // advertises, or at 512 when it carries no OPT (RFC 1035 §4.2.1).
+        // Records that do not fit are dropped and hickory sets TC.
+        let cap = response.edns().map_or(512, Edns::max_payload);
         let mut buf = Vec::with_capacity(512);
         let mut encoder = BinEncoder::new(&mut buf);
+        encoder.set_max_size(cap);
         let info = response
             .destructive_emit(&mut encoder)
             .map_err(NetError::from)?;
@@ -132,6 +137,24 @@ pub fn make_request_with_class(
     query.set_query_class(query_class);
     msg.add_query(query);
     msg.set_edns(hickory_proto::op::Edns::new());
+    let bytes = msg.to_vec().expect("encode failed");
+    Request::from_bytes(
+        bytes,
+        "127.0.0.1:12345".parse::<SocketAddr>().unwrap(),
+        Protocol::Udp,
+    )
+    .unwrap()
+}
+
+/// Build a DNS `Request` with no OPT RR at all, the way a plain RFC 1035
+/// resolver queries. Its UDP buffer is implicitly 512 bytes.
+pub fn make_request_without_edns(name: &str, query_type: RecordType) -> Request {
+    let mut msg = Message::new(0x1234, MessageType::Query, OpCode::Query);
+    msg.metadata.recursion_desired = true;
+    msg.add_query(Query::query(
+        Name::from_ascii(format!("{}.", name)).unwrap(),
+        query_type,
+    ));
     let bytes = msg.to_vec().expect("encode failed");
     Request::from_bytes(
         bytes,
@@ -199,18 +222,32 @@ pub fn make_handler(
     allowlist: &[&str],
     rewrites: &[(&str, Option<&str>, Option<&str>)],
 ) -> (DnsBlockerHandler, Arc<QueryLog>) {
+    make_handler_forwarding_to(
+        "127.0.0.1:99".parse().expect("dead upstream address"),
+        blocklist,
+        allowlist,
+        rewrites,
+    )
+}
+
+/// Same as [`make_handler`], but the forwarder points at `upstream` instead of
+/// the dead port. Tests that exercise the forwarding path itself bind a fake
+/// upstream on an ephemeral local port and pass its address here.
+pub fn make_handler_forwarding_to(
+    upstream: SocketAddr,
+    blocklist: &[&str],
+    allowlist: &[&str],
+    rewrites: &[(&str, Option<&str>, Option<&str>)],
+) -> (DnsBlockerHandler, Arc<QueryLog>) {
     let blocklist = BlocklistStore(Arc::new(RwLock::new(make_store(blocklist))));
     let allowlist = AllowlistStore(Arc::new(RwLock::new(make_store(allowlist))));
     let rewrites = Arc::new(RwLock::new(make_rewrites(rewrites)));
 
-    // Forwarder pointing at a non-listening port so forwarding fails fast
-    // rather than hitting real DNS. Block/allow/rewrite paths return before
-    // the forwarder is reached.
     let forwarder = Arc::new(RwLock::new(
         ParallelForwarder::new(
             &[rustblocker::config::UpstreamConfig {
-                address: "127.0.0.1".to_string(),
-                port: Some(99),
+                address: upstream.ip().to_string(),
+                port: Some(upstream.port()),
             }],
             1,
         )

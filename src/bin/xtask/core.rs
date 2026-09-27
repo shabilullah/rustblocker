@@ -2,8 +2,8 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
-use std::net::UdpSocket;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -54,7 +54,16 @@ pub struct DnsProbe {
     pub has_opt: bool,
     /// EDNS version advertised by the responder's OPT RR.
     pub edns_version: Option<u8>,
+    /// Size of the reply that arrived on the wire.
+    pub reply_len: usize,
     pub ede: Option<u16>,
+}
+
+impl DnsProbe {
+    /// TC bit from the response header.
+    pub fn truncated(&self) -> bool {
+        self.flags & 0x0200 != 0
+    }
 }
 
 pub struct Runner {
@@ -249,6 +258,7 @@ impl Runner {
         self.forward_strategy_dns(&settings)?;
         self.chaos_class_refusal()?;
         self.edns_version_negotiation()?;
+        self.edns_buffer_respect()?;
         self.version()?;
         self.db_api()?;
         self.stats_concurrency()?;
@@ -476,33 +486,71 @@ impl Runner {
 
     /// UDP A probe with a caller-chosen OPT version (RFC 6891 negotiation).
     pub fn dns_probe_edns(&self, domain: &str, edns_version: u8) -> Result<DnsProbe, String> {
-        udp_dns_probe_options(
-            &self.env_or("SSH_HOST", ""),
-            53,
+        DnsProbeQuery {
+            host: &self.env_or("SSH_HOST", ""),
+            port: 53,
             domain,
-            1,
-            1,
-            0x0100,
-            0,
+            query_type: 1,
+            query_class: 1,
+            request_flags: 0x0100,
+            edns_flags: 0,
             edns_version,
-            Duration::from_secs(2),
-        )
+            edns_payload: DEFAULT_EDNS_PAYLOAD,
+            timeout: Duration::from_secs(2),
+        }
+        .udp()
+    }
+
+    /// UDP TXT probe with a chosen EDNS buffer (audit A07).
+    pub fn dns_probe_txt(&self, domain: &str, edns_payload: u16) -> Result<DnsProbe, String> {
+        DnsProbeQuery {
+            host: &self.env_or("SSH_HOST", ""),
+            port: 53,
+            domain,
+            query_type: 16,
+            query_class: 1,
+            request_flags: 0x0100,
+            edns_flags: 0,
+            edns_version: 0,
+            edns_payload,
+            timeout: Duration::from_secs(3),
+        }
+        .udp()
+    }
+
+    /// TCP TXT probe with a chosen EDNS buffer (audit A07).
+    pub fn dns_probe_txt_tcp(&self, domain: &str, edns_payload: u16) -> Result<DnsProbe, String> {
+        DnsProbeQuery {
+            host: &self.env_or("SSH_HOST", ""),
+            port: 53,
+            domain,
+            query_type: 16,
+            query_class: 1,
+            request_flags: 0x0100,
+            edns_flags: 0,
+            edns_version: 0,
+            edns_payload,
+            timeout: Duration::from_secs(3),
+        }
+        .tcp()
     }
 
     /// CHAOS-class TXT probe (query class 3, type 16) for identity-disclosure
     /// audits: `version.bind`, `id.server`, `version.server`, `hostname.bind`.
     pub fn chaos_txt_probe(&self, domain: &str) -> Result<DnsProbe, String> {
-        udp_dns_probe_options(
-            &self.env_or("SSH_HOST", ""),
-            53,
+        DnsProbeQuery {
+            host: &self.env_or("SSH_HOST", ""),
+            port: 53,
             domain,
-            16,
-            3,
-            0x0100,
-            0,
-            0,
-            Duration::from_secs(2),
-        )
+            query_type: 16,
+            query_class: 3,
+            request_flags: 0x0100,
+            edns_flags: 0,
+            edns_version: 0,
+            edns_payload: DEFAULT_EDNS_PAYLOAD,
+            timeout: Duration::from_secs(2),
+        }
+        .udp()
     }
 
     pub fn resource_snapshot(&self) -> Result<ResourceSnapshot, String> {
@@ -1042,6 +1090,71 @@ impl Runner {
             );
         } else {
             self.fail("edns-version-negotiation", failures.join("; "));
+        }
+        Ok(())
+    }
+
+    /// EDNS buffer respect (audit A07): a client that advertises 512 bytes must
+    /// get TC=1 within 512 bytes, and the same query over TCP must return the
+    /// full answer. Uses a name known to answer with a large TXT RRset; the
+    /// forwarder is expected to ask upstream with its own 1232-byte buffer, so
+    /// the answer arrives whole and gets truncated per client.
+    fn edns_buffer_respect(&mut self) -> Result<(), String> {
+        let domain = self.env_or("BIG_PROBE_DOMAIN", "google.com");
+        let mut failures = Vec::new();
+        let mut details = Vec::new();
+
+        match self.dns_probe_txt(&domain, 512) {
+            Ok(probe) if probe.rcode == 0 && probe.truncated() && probe.reply_len <= 512 => {
+                details.push(format!("udp512=TC/{}B", probe.reply_len));
+            }
+            Ok(probe) => failures.push(format!(
+                "512 byte UDP rcode={} tc={} len={} answers={} (want TC=1 within 512 bytes)",
+                probe.rcode,
+                probe.truncated(),
+                probe.reply_len,
+                probe.answers
+            )),
+            Err(err) => failures.push(format!("512 byte UDP: {err}")),
+        }
+
+        match self.dns_probe_txt_tcp(&domain, 512) {
+            Ok(probe) if probe.rcode == 0 && !probe.truncated() && probe.answers > 0 => {
+                details.push(format!(
+                    "tcp512={}B/{} answers",
+                    probe.reply_len, probe.answers
+                ));
+            }
+            Ok(probe) => failures.push(format!(
+                "512 byte TCP rcode={} tc={} len={} answers={} (want the full answer, no TC)",
+                probe.rcode,
+                probe.truncated(),
+                probe.reply_len,
+                probe.answers
+            )),
+            Err(err) => failures.push(format!("512 byte TCP: {err}")),
+        }
+
+        match self.dns_probe_txt(&domain, 1232) {
+            Ok(probe) if probe.rcode == 0 && !probe.truncated() && probe.reply_len > 512 => {
+                details.push(format!("udp1232={}B", probe.reply_len));
+            }
+            Ok(probe) => failures.push(format!(
+                "1232 byte UDP rcode={} tc={} len={} (want the whole answer in one datagram)",
+                probe.rcode,
+                probe.truncated(),
+                probe.reply_len
+            )),
+            Err(err) => failures.push(format!("1232 byte UDP: {err}")),
+        }
+
+        if failures.is_empty() {
+            self.ok(
+                "edns-buffer-respect",
+                format!("{domain}: {}", details.join(" ")),
+            );
+        } else {
+            self.fail("edns-buffer-respect", failures.join("; "));
         }
         Ok(())
     }
@@ -1643,17 +1756,119 @@ pub(crate) fn target_dns_probe_port(
 }
 
 pub(crate) fn target_dnssec_probe(host: &str, domain: &str) -> Result<DnsProbe, String> {
-    udp_dns_probe_options(
+    DnsProbeQuery {
         host,
-        53,
+        port: 53,
         domain,
-        48,
-        1,
-        0x0110,
-        0x8000,
-        0,
-        Duration::from_secs(2),
-    )
+        query_type: 48,
+        query_class: 1,
+        request_flags: 0x0110,
+        edns_flags: 0x8000,
+        edns_version: 0,
+        edns_payload: DEFAULT_EDNS_PAYLOAD,
+        timeout: Duration::from_secs(2),
+    }
+    .udp()
+}
+
+/// Everything a raw DNS probe needs, so the UDP and TCP transports share one
+/// packet layout instead of duplicating a ten-parameter signature.
+struct DnsProbeQuery<'a> {
+    host: &'a str,
+    port: u16,
+    domain: &'a str,
+    query_type: u16,
+    query_class: u16,
+    request_flags: u16,
+    edns_flags: u16,
+    edns_version: u8,
+    edns_payload: u16,
+    timeout: Duration,
+}
+
+/// EDNS buffer the probes advertise unless a check asks for another size. 1232
+/// is the largest payload safe from IP fragmentation (DNS flag day 2020).
+const DEFAULT_EDNS_PAYLOAD: u16 = 1232;
+
+impl DnsProbeQuery<'_> {
+    fn packet(&self) -> Result<Vec<u8>, String> {
+        if self.host.is_empty() || self.domain.is_empty() {
+            return Err("missing dns host or domain".to_string());
+        }
+        let mut packet = Vec::with_capacity(512);
+        packet.extend_from_slice(&0x5243_u16.to_be_bytes());
+        packet.extend_from_slice(&self.request_flags.to_be_bytes());
+        packet.extend_from_slice(&1_u16.to_be_bytes());
+        packet.extend_from_slice(&0_u16.to_be_bytes());
+        packet.extend_from_slice(&0_u16.to_be_bytes());
+        packet.extend_from_slice(&1_u16.to_be_bytes());
+        encode_dns_name(&mut packet, self.domain)?;
+        packet.extend_from_slice(&self.query_type.to_be_bytes());
+        packet.extend_from_slice(&self.query_class.to_be_bytes());
+        packet.push(0);
+        packet.extend_from_slice(&41_u16.to_be_bytes());
+        packet.extend_from_slice(&self.edns_payload.to_be_bytes());
+        packet.extend_from_slice(
+            &((u32::from(self.edns_version) << 16) | u32::from(self.edns_flags)).to_be_bytes(),
+        );
+        packet.extend_from_slice(&0_u16.to_be_bytes());
+        Ok(packet)
+    }
+
+    fn udp(&self) -> Result<DnsProbe, String> {
+        let packet = self.packet()?;
+        let socket = UdpSocket::bind("0.0.0.0:0").map_err(|err| format!("bind udp dns: {err}"))?;
+        socket
+            .set_read_timeout(Some(self.timeout))
+            .map_err(|err| format!("set dns timeout: {err}"))?;
+        socket
+            .set_write_timeout(Some(self.timeout))
+            .map_err(|err| format!("set dns timeout: {err}"))?;
+        socket
+            .send_to(&packet, (self.host, self.port))
+            .map_err(|err| format!("send dns query: {err}"))?;
+        let mut buf = vec![0_u8; 4096];
+        let (len, _) = socket
+            .recv_from(&mut buf)
+            .map_err(|err| format!("receive dns response: {err}"))?;
+        parse_dns_probe_response(&buf[..len])
+    }
+
+    fn tcp(&self) -> Result<DnsProbe, String> {
+        let packet = self.packet()?;
+        let addrs = (self.host, self.port)
+            .to_socket_addrs()
+            .map_err(|err| format!("resolve dns host: {err}"))?;
+        let mut last_error = String::from("no addresses resolved");
+        for addr in addrs {
+            let Ok(mut stream) = TcpStream::connect_timeout(&addr, self.timeout) else {
+                last_error = format!("connect {addr} failed");
+                continue;
+            };
+            stream
+                .set_read_timeout(Some(self.timeout))
+                .map_err(|err| format!("set dns timeout: {err}"))?;
+            stream
+                .set_write_timeout(Some(self.timeout))
+                .map_err(|err| format!("set dns timeout: {err}"))?;
+            let length =
+                u16::try_from(packet.len()).map_err(|_| "dns query too long".to_string())?;
+            stream
+                .write_all(&length.to_be_bytes())
+                .and_then(|()| stream.write_all(&packet))
+                .map_err(|err| format!("send dns query: {err}"))?;
+            let mut length = [0_u8; 2];
+            stream
+                .read_exact(&mut length)
+                .map_err(|err| format!("receive dns length: {err}"))?;
+            let mut buf = vec![0_u8; usize::from(u16::from_be_bytes(length))];
+            stream
+                .read_exact(&mut buf)
+                .map_err(|err| format!("receive dns response: {err}"))?;
+            return parse_dns_probe_response(&buf);
+        }
+        Err(format!("connect tcp dns: {last_error}"))
+    }
 }
 
 fn udp_dns_probe(
@@ -1663,58 +1878,19 @@ fn udp_dns_probe(
     query_type: u16,
     timeout: Duration,
 ) -> Result<DnsProbe, String> {
-    udp_dns_probe_options(host, port, domain, query_type, 1, 0x0100, 0, 0, timeout)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn udp_dns_probe_options(
-    host: &str,
-    port: u16,
-    domain: &str,
-    query_type: u16,
-    query_class: u16,
-    request_flags: u16,
-    edns_flags: u16,
-    edns_version: u8,
-    timeout: Duration,
-) -> Result<DnsProbe, String> {
-    if host.is_empty() || domain.is_empty() {
-        return Err("missing dns host or domain".to_string());
+    DnsProbeQuery {
+        host,
+        port,
+        domain,
+        query_type,
+        query_class: 1,
+        request_flags: 0x0100,
+        edns_flags: 0,
+        edns_version: 0,
+        edns_payload: DEFAULT_EDNS_PAYLOAD,
+        timeout,
     }
-    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|err| format!("bind udp dns: {err}"))?;
-    socket
-        .set_read_timeout(Some(timeout))
-        .map_err(|err| format!("set dns timeout: {err}"))?;
-    socket
-        .set_write_timeout(Some(timeout))
-        .map_err(|err| format!("set dns timeout: {err}"))?;
-
-    let mut packet = Vec::with_capacity(512);
-    packet.extend_from_slice(&0x5243_u16.to_be_bytes());
-    packet.extend_from_slice(&request_flags.to_be_bytes());
-    packet.extend_from_slice(&1_u16.to_be_bytes());
-    packet.extend_from_slice(&0_u16.to_be_bytes());
-    packet.extend_from_slice(&0_u16.to_be_bytes());
-    packet.extend_from_slice(&1_u16.to_be_bytes());
-    encode_dns_name(&mut packet, domain)?;
-    packet.extend_from_slice(&query_type.to_be_bytes());
-    packet.extend_from_slice(&query_class.to_be_bytes());
-    packet.push(0);
-    packet.extend_from_slice(&41_u16.to_be_bytes());
-    packet.extend_from_slice(&1232_u16.to_be_bytes());
-    packet.extend_from_slice(
-        &((u32::from(edns_version) << 16) | u32::from(edns_flags)).to_be_bytes(),
-    );
-    packet.extend_from_slice(&0_u16.to_be_bytes());
-
-    socket
-        .send_to(&packet, (host, port))
-        .map_err(|err| format!("send dns query: {err}"))?;
-    let mut buf = [0_u8; 1232];
-    let (len, _) = socket
-        .recv_from(&mut buf)
-        .map_err(|err| format!("receive dns response: {err}"))?;
-    parse_dns_probe_response(&buf[..len])
+    .udp()
 }
 
 fn encode_dns_name(packet: &mut Vec<u8>, domain: &str) -> Result<(), String> {
@@ -1837,6 +2013,7 @@ fn parse_dns_probe_response(buf: &[u8]) -> Result<DnsProbe, String> {
         has_rrsig,
         has_opt,
         edns_version,
+        reply_len: buf.len(),
         ede,
     })
 }

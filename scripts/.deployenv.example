@@ -32,6 +32,9 @@ DNS_BURST_MAX_FAILURES=0
 FORWARD_PROBE_DOMAIN=example.com
 # DNSSEC-signed zone used to prove DNSKEY/RRSIG and EDNS forwarding.
 DNSSEC_PROBE_DOMAIN=cloudflare.com
+# Name whose TXT RRset exceeds 512 bytes, used to prove TC=1 within the
+# client's advertised buffer and the full answer over TCP.
+BIG_PROBE_DOMAIN=google.com
 
 
 # Number of background DNS probes used while API hot-reload changes are applied.
