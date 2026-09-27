@@ -1105,15 +1105,23 @@ impl Runner {
         let mut details = Vec::new();
 
         match self.dns_probe_txt(&domain, 512) {
-            Ok(probe) if probe.rcode == 0 && probe.truncated() && probe.reply_len <= 512 => {
-                details.push(format!("udp512=TC/{}B", probe.reply_len));
+            Ok(probe)
+                if probe.rcode == 0
+                    && probe.truncated()
+                    && probe.reply_len <= 512
+                    && probe.has_opt
+                    && probe.edns_version == Some(0) =>
+            {
+                details.push(format!("udp512=TC/{}B+opt", probe.reply_len));
             }
             Ok(probe) => failures.push(format!(
-                "512 byte UDP rcode={} tc={} len={} answers={} (want TC=1 within 512 bytes)",
+                "512 byte UDP rcode={} tc={} len={} answers={} opt={} version={:?} (want TC=1 within 512 bytes with the OPT kept)",
                 probe.rcode,
                 probe.truncated(),
                 probe.reply_len,
-                probe.answers
+                probe.answers,
+                probe.has_opt,
+                probe.edns_version
             )),
             Err(err) => failures.push(format!("512 byte UDP: {err}")),
         }

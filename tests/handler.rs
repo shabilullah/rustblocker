@@ -419,11 +419,14 @@ async fn spawn_txt_upstream() -> (SocketAddr, Arc<Mutex<Option<UpstreamView>>>) 
                 .first()
                 .map(|query| query.name().clone())
                 .unwrap_or_else(Name::root);
+            // 240 byte records on purpose: three of them fill a 512 byte reply
+            // to within two bytes, which is exactly the case where an emitter
+            // that writes them all leaves no room for the OPT.
             for index in 0..3 {
                 response.answers.push(Record::from_rdata(
                     name.clone(),
                     60,
-                    RData::TXT(TXT::new(vec![format!("{index}{}", "x".repeat(200))])),
+                    RData::TXT(TXT::new(vec![format!("{index}{}", "x".repeat(227))])),
                 ));
             }
             let mut edns = hickory_proto::op::Edns::new();
@@ -446,21 +449,30 @@ async fn spawn_txt_upstream() -> (SocketAddr, Arc<Mutex<Option<UpstreamView>>>) 
     (address, seen)
 }
 
+/// What the client saw, measured from the exact bytes hickory encoded.
+struct ForwardOutcome {
+    truncated: bool,
+    answers: usize,
+    opt: Option<u16>,
+    len: usize,
+}
+
 async fn forward_probe(
     handler: &rustblocker::handler::DnsBlockerHandler,
     request: hickory_server::server::Request,
-) -> (bool, usize, Option<u16>, usize) {
+) -> ForwardOutcome {
     let mock = MockResponseHandler::new();
     let _ = handler
         .handle_request::<_, TokioTime>(&request, mock.clone())
         .await;
+    let len = mock.raw().len();
     let message = mock.message();
-    (
-        message.metadata.truncation,
-        message.answers.len(),
-        message.edns.as_ref().map(|edns| edns.max_payload()),
-        message.to_vec().expect("re-encode").len(),
-    )
+    ForwardOutcome {
+        truncated: message.metadata.truncation,
+        answers: message.answers.len(),
+        opt: message.edns.as_ref().map(|edns| edns.max_payload()),
+        len,
+    }
 }
 
 #[tokio::test]
@@ -468,19 +480,32 @@ async fn forwarded_big_answer_is_truncated_for_a_small_client_buffer() {
     let (upstream, seen) = spawn_txt_upstream().await;
     let (handler, _) = make_handler_forwarding_to(upstream, &[], &[], &[]);
 
-    // Client advertises 512 bytes: it must get TC=1 within 512 bytes, and the
-    // upstream must still have been asked with our own 1232 byte buffer.
-    let (truncated, answers, payload, len) = forward_probe(
+    // Client advertises 512 bytes: it must get TC=1 within 512 bytes, with its
+    // OPT intact, and the upstream must still have been asked with our own 1232
+    // byte buffer.
+    let outcome = forward_probe(
         &handler,
         make_request_with_edns("big.example.com", RecordType::TXT, 0, 512, false),
     )
     .await;
-    assert!(truncated, "a 680 byte answer cannot fit a 512 byte buffer");
-    // hickory drops the records that do not fit and sets TC; it truncates
-    // mid-RRset, so any number below the full three can remain.
-    assert!(answers < 3, "the full RRset cannot fit: {answers} records");
-    assert!(len <= 512, "reply must stay within the advertised buffer");
-    assert_eq!(payload, Some(512), "response echoes the client's buffer");
+    assert!(
+        outcome.truncated,
+        "a 680 byte answer cannot fit a 512 byte buffer"
+    );
+    assert!(
+        outcome.answers < 3,
+        "the full RRset cannot fit: {} records",
+        outcome.answers
+    );
+    assert!(
+        outcome.len <= 512,
+        "reply must stay within the advertised buffer"
+    );
+    assert_eq!(
+        outcome.opt,
+        Some(512),
+        "a truncated reply still carries the OPT RFC 6891 §6.1.1 requires"
+    );
     let view = seen.lock().expect("upstream was queried");
     assert_eq!(
         view.edns_payload,
@@ -495,15 +520,18 @@ async fn forwarded_big_answer_survives_a_large_client_buffer() {
     let (upstream, seen) = spawn_txt_upstream().await;
     let (handler, _) = make_handler_forwarding_to(upstream, &[], &[], &[]);
 
-    let (truncated, answers, payload, len) = forward_probe(
+    let outcome = forward_probe(
         &handler,
         make_request_with_edns("big.example.com", RecordType::TXT, 0, 1232, true),
     )
     .await;
-    assert!(!truncated, "680 bytes fit a 1232 byte buffer");
-    assert_eq!(answers, 3, "the whole RRset arrives");
-    assert!(len > 512, "answer is genuinely larger than 512 bytes");
-    assert_eq!(payload, Some(1232));
+    assert!(!outcome.truncated, "680 bytes fit a 1232 byte buffer");
+    assert_eq!(outcome.answers, 3, "the whole RRset arrives");
+    assert!(
+        outcome.len > 512,
+        "answer is genuinely larger than 512 bytes"
+    );
+    assert_eq!(outcome.opt, Some(1232));
     let view = seen.lock().expect("upstream was queried");
     assert_eq!(view.edns_payload, Some(1232));
     assert!(view.dnssec_ok, "DO is forwarded upstream");
@@ -514,14 +542,17 @@ async fn no_edns_client_gets_no_opt_and_a_512_cap() {
     let (upstream, seen) = spawn_txt_upstream().await;
     let (handler, _) = make_handler_forwarding_to(upstream, &[], &[], &[]);
 
-    let (truncated, _, payload, len) = forward_probe(
+    let outcome = forward_probe(
         &handler,
         make_request_without_edns("big.example.com", RecordType::TXT),
     )
     .await;
-    assert!(truncated, "RFC 1035 caps a no-EDNS reply at 512 bytes");
-    assert!(len <= 512);
-    assert_eq!(payload, None, "no OPT may be sent to a no-EDNS client");
+    assert!(
+        outcome.truncated,
+        "RFC 1035 caps a no-EDNS reply at 512 bytes"
+    );
+    assert!(outcome.len <= 512);
+    assert_eq!(outcome.opt, None, "no OPT may be sent to a no-EDNS client");
     let view = seen.lock().expect("upstream was queried");
     assert_eq!(
         view.edns_payload,

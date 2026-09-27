@@ -8,13 +8,14 @@ use futures::future::{BoxFuture, FutureExt};
 use futures::stream::{FuturesUnordered, StreamExt};
 use hickory_net::NetError;
 use hickory_net::proto::op::{
-    DnsRequest, DnsRequestOptions, DnsResponse, Edns, Message, ResponseCode,
+    DnsRequest, DnsRequestOptions, DnsResponse, Edns, Message, ResponseCode, emit_message_parts,
 };
 use hickory_net::runtime::TokioRuntimeProvider;
 use hickory_net::tcp::TcpClientStream;
 use hickory_net::udp::UdpClientStream;
-use hickory_net::xfer::{DnsExchange, DnsHandle, FirstAnswer};
-use hickory_proto::rr::Name;
+use hickory_net::xfer::{DnsExchange, DnsHandle, FirstAnswer, Protocol};
+use hickory_proto::rr::{Name, Record};
+use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
 use hickory_server::server::{ResponseHandler, ResponseInfo};
 use hickory_server::zone_handler::MessageResponseBuilder;
 use tokio::time::timeout;
@@ -606,11 +607,15 @@ impl ParallelForwarder {
         latency_us: u64,
     ) -> Result<ResolveResult> {
         let resolver = response_label(&response, self.addresses.get(idx));
-        let message = downstream_message(
+        let mut message = downstream_message(
             response.into_message(),
             request.metadata.id,
             request.edns.as_ref(),
         );
+        if request.protocol() == Protocol::Udp {
+            let payload = request.edns.as_ref().map_or(512, Edns::max_payload);
+            reserve_opt_space(&mut message, payload);
+        }
         let mut builder = MessageResponseBuilder::from_message_request(request);
         if let Some(edns) = &message.edns {
             builder.edns(edns);
@@ -644,6 +649,87 @@ impl ParallelForwarder {
             resolver: label.to_string(),
             latency_us: start.elapsed().as_micros() as u64,
         })
+    }
+}
+
+/// Header, questions and the OPT record: everything a reply carries before its
+/// first record.
+fn skeleton_len(message: &Message) -> usize {
+    let mut buf = Vec::with_capacity(256);
+    let mut encoder = BinEncoder::new(&mut buf);
+    let mut answers = std::iter::empty::<&Record>();
+    let mut authorities = std::iter::empty::<&Record>();
+    let mut additionals = std::iter::empty::<&Record>();
+    match emit_message_parts(
+        &message.metadata,
+        &mut message.queries.iter(),
+        &mut answers,
+        &mut authorities,
+        &mut additionals,
+        message.edns.as_ref(),
+        None,
+        &mut encoder,
+    ) {
+        Ok(_) => buf.len(),
+        // An unusable estimate would keep too much, so leave the reply alone
+        // and let the encoder cap it.
+        Err(_) => usize::MAX,
+    }
+}
+
+/// hickory emits the OPT record after every record section, so a reply whose
+/// records fill the client's buffer ships without its OPT. RFC 6891 §6.1.1
+/// requires one, and Cloudflare and Quad9 both keep it by dropping answers
+/// instead. Reserve room for the skeleton first and then drop whole records
+/// until the reply fits.
+fn reserve_opt_space(message: &mut Message, client_payload: u16) {
+    if message.edns.is_none() {
+        return;
+    }
+    let cap = usize::from(client_payload.max(512));
+    let Some(budget) = cap.checked_sub(skeleton_len(message)) else {
+        return;
+    };
+
+    // Seed a scratch encoder with the questions so the record sizes below
+    // include exactly the name compression the emitted reply will use.
+    let mut scratch = Vec::with_capacity(512);
+    let mut encoder = BinEncoder::new(&mut scratch);
+    for query in &message.queries {
+        if query.emit(&mut encoder).is_err() {
+            return;
+        }
+    }
+    let question_len = encoder.len();
+
+    let mut full = false;
+    let mut dropped = false;
+    for section in [
+        &mut message.answers,
+        &mut message.authorities,
+        &mut message.additionals,
+    ] {
+        let mut kept = Vec::with_capacity(section.len());
+        for record in section.drain(..) {
+            if full {
+                dropped = true;
+                continue;
+            }
+            let fits = record.emit(&mut encoder).is_ok() && encoder.len() - question_len <= budget;
+            if fits {
+                kept.push(record);
+            } else {
+                // Once a record does not fit none of the following ones will
+                // either, and stopping here leaves the scratch buffer half
+                // written rather than pointing at records it dropped.
+                full = true;
+                dropped = true;
+            }
+        }
+        *section = kept;
+    }
+    if dropped {
+        message.metadata.truncation = true;
     }
 }
 
@@ -845,6 +931,93 @@ mod tests {
         assert_eq!(edns.max_payload(), 1232);
         assert!(!edns.flags().dnssec_ok);
         assert!(forwarded.options().use_edns);
+    }
+
+    #[test]
+    fn reserve_opt_space_fits_the_reply_and_keeps_the_opt() {
+        let mut message = Message::response(7, hickory_proto::op::OpCode::Query);
+        message.queries.push(Query::query(
+            Name::from_ascii("big.example.com.").unwrap(),
+            RecordType::TXT,
+        ));
+        for index in 0..8 {
+            message.answers.push(record(
+                "big.example.com",
+                60,
+                RData::TXT(hickory_proto::rr::rdata::TXT::new(vec![format!(
+                    "{index}{}",
+                    "x".repeat(200)
+                )])),
+            ));
+        }
+        let mut edns = Edns::new();
+        edns.set_max_payload(512);
+        message.edns = Some(edns);
+
+        reserve_opt_space(&mut message, 512);
+
+        assert!(
+            message.metadata.truncation,
+            "dropping records must raise TC so the client retries over TCP"
+        );
+        assert!(
+            message.answers.len() < 8,
+            "records that cannot fit are dropped, kept {}",
+            message.answers.len()
+        );
+
+        let mut buf = Vec::new();
+        let mut encoder = BinEncoder::new(&mut buf);
+        encoder.set_max_size(512);
+        let mut answers = message.answers.iter();
+        let mut authorities = std::iter::empty::<&Record>();
+        let mut additionals = std::iter::empty::<&Record>();
+        emit_message_parts(
+            &message.metadata,
+            &mut message.queries.iter(),
+            &mut answers,
+            &mut authorities,
+            &mut additionals,
+            message.edns.as_ref(),
+            None,
+            &mut encoder,
+        )
+        .expect("the reserved reply must encode");
+
+        assert!(
+            buf.len() <= 512,
+            "reply stays within the buffer: {}",
+            buf.len()
+        );
+        let parsed = Message::from_vec(&buf).expect("parse the encoded reply");
+        assert!(
+            parsed.edns.is_some(),
+            "the reservation must keep the OPT in a truncated reply"
+        );
+        assert!(parsed.metadata.truncation);
+        assert!(parsed.answers.len() < 8);
+    }
+
+    #[test]
+    fn reserve_opt_space_leaves_a_fitting_reply_alone() {
+        let mut message = Message::response(7, hickory_proto::op::OpCode::Query);
+        message.queries.push(Query::query(
+            Name::from_ascii("small.example.com.").unwrap(),
+            RecordType::A,
+        ));
+        message.answers.push(record(
+            "small.example.com",
+            60,
+            RData::A(A::from(Ipv4Addr::new(192, 0, 2, 1))),
+        ));
+        let mut edns = Edns::new();
+        edns.set_max_payload(512);
+        message.edns = Some(edns);
+
+        reserve_opt_space(&mut message, 512);
+
+        assert_eq!(message.answers.len(), 1, "nothing is dropped");
+        assert!(!message.metadata.truncation);
     }
 
     #[test]

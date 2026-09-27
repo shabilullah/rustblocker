@@ -84,6 +84,11 @@ impl MockResponseHandler {
         Message::from_vec(self.bytes.read().as_deref().expect("missing DNS response"))
             .expect("invalid DNS response")
     }
+
+    /// The exact bytes hickory encoded, before any reparsing.
+    pub fn raw(&self) -> Vec<u8> {
+        self.bytes.read().clone().expect("missing DNS response")
+    }
 }
 
 impl std::default::Default for MockResponseHandler {
