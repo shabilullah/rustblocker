@@ -264,19 +264,43 @@ fn blocked_response(
     }
 }
 
-fn blocked_response_edns(request: &Request, info_code: u16) -> Option<Edns> {
+/// OPT record echoed in locally generated responses.
+///
+/// RFC 6891 §6.1.1: a responder MUST include an OPT RR in its response if the
+/// request carried one. The version advertised is always 0 — the only version
+/// this forwarder implements — and the DO bit is copied back per §6.2.6.
+/// `info_code` adds an RFC 8914 extended DNS error.
+pub(crate) fn response_edns(request: &Request, info_code: Option<u16>) -> Option<Edns> {
     request.edns.as_ref().map(|request_edns| {
         let mut response_edns = Edns::new();
         response_edns
             .set_version(0)
-            .set_max_payload(request_edns.max_payload());
-        response_edns.options_mut().insert(EdnsOption::Unknown(
-            EDE_OPTION_CODE,
-            info_code.to_be_bytes().to_vec(),
-        ));
+            // §6.2.3: payload sizes below 512 are treated as 512.
+            .set_max_payload(request_edns.max_payload().max(512))
+            .set_dnssec_ok(request_edns.flags().dnssec_ok);
+        if let Some(info_code) = info_code {
+            response_edns.options_mut().insert(EdnsOption::Unknown(
+                EDE_OPTION_CODE,
+                info_code.to_be_bytes().to_vec(),
+            ));
+        }
         response_edns
     })
 }
+
+/// Response builder for locally generated replies, with the echoed OPT from
+/// [`response_edns`] already attached.
+pub(crate) fn local_builder<'q>(
+    request: &'q Request,
+    edns: Option<&'q Edns>,
+) -> MessageResponseBuilder<'q> {
+    let mut builder = MessageResponseBuilder::from_message_request(request);
+    if let Some(edns) = edns {
+        builder.edns(edns);
+    }
+    builder
+}
+
 /// Construct a fallback `ResponseInfo` (SERVFAIL) when the response cannot be
 /// sent (client disconnect, IO error). Mirrors hickory's internal
 /// `ResponseInfo::serve_failed`, which is `pub(crate)`. Built via the public
@@ -315,7 +339,8 @@ impl RequestHandler for DnsBlockerHandler {
                         "DNS concurrency limit reached (max_in_flight={}); rejecting",
                         self.concurrency.max_in_flight()
                     );
-                    let builder = MessageResponseBuilder::from_message_request(request);
+                    let response_edns = response_edns(request, None);
+                    let builder = local_builder(request, response_edns.as_ref());
                     let response = builder.error_msg(&request.metadata, ResponseCode::ServFail);
                     let mut rh = response_handle;
                     return match rh.send_response(response).await {
@@ -336,7 +361,8 @@ impl RequestHandler for DnsBlockerHandler {
             };
             if is_blocked {
                 warn!("ACL rejected: {}", src_ip);
-                let builder = MessageResponseBuilder::from_message_request(request);
+                let response_edns = response_edns(request, None);
+                let builder = local_builder(request, response_edns.as_ref());
                 let response = builder.error_msg(&request.metadata, ResponseCode::Refused);
                 let mut rh = response_handle;
                 return match rh.send_response(response).await {
@@ -347,11 +373,43 @@ impl RequestHandler for DnsBlockerHandler {
                     }
                 };
             }
+
+            // RFC 6891 §6.1.3: an OPT advertising a version we do not
+            // implement must be answered BADVERS, with the high half of the
+            // rcode carried in the response OPT. Deciding here instead of
+            // relaying the upstream's verdict keeps the answer deterministic:
+            // some upstreams ignore an unknown version and answer normally,
+            // others return BADVERS.
+            if let Some(request_edns) = request
+                .edns
+                .as_ref()
+                .filter(|request_edns| request_edns.version() > 0)
+            {
+                warn!(
+                    "Refusing EDNS version {} from {}: only version 0 is implemented",
+                    request_edns.version(),
+                    src_ip
+                );
+                let response_edns = response_edns(request, None);
+                let builder = local_builder(request, response_edns.as_ref());
+                let mut metadata = Metadata::response_from_request(&request.metadata);
+                metadata.response_code = ResponseCode::BADVERS;
+                let mut rh = response_handle;
+                return match rh.send_response(builder.build_no_records(metadata)).await {
+                    Ok(info) => info,
+                    Err(e) => {
+                        warn!("failed to send BADVERS response: {}", e);
+                        serve_failed(request)
+                    }
+                };
+            }
+
             let query = match request.queries.queries().first() {
                 Some(q) => q,
                 None => {
                     warn!("Request with no queries");
-                    let builder = MessageResponseBuilder::from_message_request(request);
+                    let response_edns = response_edns(request, None);
+                    let builder = local_builder(request, response_edns.as_ref());
                     let response = builder.error_msg(&request.metadata, ResponseCode::FormErr);
                     let mut rh = response_handle;
                     return match rh.send_response(response).await {
@@ -381,7 +439,8 @@ impl RequestHandler for DnsBlockerHandler {
                     "Refusing non-IN query from {}: {} ({}) class={}",
                     src_ip, domain, query_type, query_class
                 );
-                let builder = MessageResponseBuilder::from_message_request(request);
+                let response_edns = response_edns(request, None);
+                let builder = local_builder(request, response_edns.as_ref());
                 let response = builder.error_msg(&request.metadata, ResponseCode::Refused);
                 let mut rh = response_handle;
                 return match rh.send_response(response).await {
@@ -413,7 +472,8 @@ impl RequestHandler for DnsBlockerHandler {
                     latency_us: None,
                 });
                 debug!("Rewrite: {} -> {}", domain, rdata);
-                let builder = MessageResponseBuilder::from_message_request(request);
+                let response_edns = response_edns(request, None);
+                let builder = local_builder(request, response_edns.as_ref());
                 let mut metadata = Metadata::response_from_request(&request.metadata);
                 metadata.response_code = ResponseCode::NoError;
                 let record = Record::from_rdata(query_name, 60, rdata);
@@ -460,11 +520,8 @@ impl RequestHandler for DnsBlockerHandler {
                     BlockResponse::Answer(_) => EDE_FORGED_ANSWER,
                     BlockResponse::NxDomain | BlockResponse::Refused => EDE_BLOCKED,
                 };
-                let response_edns = blocked_response_edns(request, info_code);
-                let mut builder = MessageResponseBuilder::from_message_request(request);
-                if let Some(edns) = &response_edns {
-                    builder.edns(edns);
-                }
+                let response_edns = response_edns(request, Some(info_code));
+                let builder = local_builder(request, response_edns.as_ref());
                 let mut metadata = Metadata::response_from_request(&request.metadata);
                 let mut rh = response_handle;
                 let result = match block_response {

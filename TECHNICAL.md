@@ -10,6 +10,7 @@ This file contains the technical, build, test, storage, API, and deployment deta
 - **Parallel Forwarding**: races queries across multiple upstream resolvers
 - **UDP + TCP**: listens on both protocols simultaneously
 - **Non-IN class refusal**: CHAOS-class identity probes (`version.bind`, `version.server`, `id.server`, `hostname.bind`) and any other non-IN class get REFUSED locally instead of being forwarded, so upstream resolver identity strings never leak through this server
+- **EDNS version negotiation**: an OPT advertising a version above 0 is answered BADVERS locally (full rcode 16) instead of being relayed, and every locally generated response echoes an OPT with version 0, the client's payload (minimum 512) and the DO bit
 - **Web Management UI**: TailwindCSS dark UI
 - **Query Statistics**: tracks totals, top clients, top domains, and recent queries
 - **Live Query Log**: Server-Sent Events stream

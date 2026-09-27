@@ -40,6 +40,8 @@ pub struct ResourceSnapshot {
 #[derive(Debug, Clone, Copy)]
 pub struct DnsProbe {
     pub rcode: u8,
+    /// rcode including the OPT extended-rcode bits (BADVERS is 16).
+    pub full_rcode: u16,
     pub flags: u16,
     pub answers: u16,
     pub authorities: u16,
@@ -50,6 +52,8 @@ pub struct DnsProbe {
     pub authority_soa_minimum: Option<u32>,
     pub has_rrsig: bool,
     pub has_opt: bool,
+    /// EDNS version advertised by the responder's OPT RR.
+    pub edns_version: Option<u8>,
     pub ede: Option<u16>,
 }
 
@@ -244,6 +248,7 @@ impl Runner {
         self.adaptive_hedge_delay(&settings)?;
         self.forward_strategy_dns(&settings)?;
         self.chaos_class_refusal()?;
+        self.edns_version_negotiation()?;
         self.version()?;
         self.db_api()?;
         self.stats_concurrency()?;
@@ -469,6 +474,21 @@ impl Runner {
         )
     }
 
+    /// UDP A probe with a caller-chosen OPT version (RFC 6891 negotiation).
+    pub fn dns_probe_edns(&self, domain: &str, edns_version: u8) -> Result<DnsProbe, String> {
+        udp_dns_probe_options(
+            &self.env_or("SSH_HOST", ""),
+            53,
+            domain,
+            1,
+            1,
+            0x0100,
+            0,
+            edns_version,
+            Duration::from_secs(2),
+        )
+    }
+
     /// CHAOS-class TXT probe (query class 3, type 16) for identity-disclosure
     /// audits: `version.bind`, `id.server`, `version.server`, `hostname.bind`.
     pub fn chaos_txt_probe(&self, domain: &str) -> Result<DnsProbe, String> {
@@ -479,6 +499,7 @@ impl Runner {
             16,
             3,
             0x0100,
+            0,
             0,
             Duration::from_secs(2),
         )
@@ -943,12 +964,17 @@ impl Runner {
         let mut failures = Vec::new();
         for name in names {
             match self.chaos_txt_probe(name) {
-                Ok(probe) if probe.rcode == 5 && probe.answers == 0 && probe.authorities == 0 => {
-                    details.push(format!("{name}=REFUSED/0"));
+                Ok(probe)
+                    if probe.rcode == 5
+                        && probe.answers == 0
+                        && probe.authorities == 0
+                        && probe.edns_version == Some(0) =>
+                {
+                    details.push(format!("{name}=REFUSED/0+opt"));
                 }
                 Ok(probe) => failures.push(format!(
-                    "{name} rcode={} answers={} authorities={} (want REFUSED with no records)",
-                    probe.rcode, probe.answers, probe.authorities
+                    "{name} rcode={} answers={} authorities={} opt={} version={:?} (want REFUSED with no records and a v0 OPT)",
+                    probe.rcode, probe.answers, probe.authorities, probe.has_opt, probe.edns_version
                 )),
                 Err(err) => failures.push(format!("{name}: {err}")),
             }
@@ -960,6 +986,62 @@ impl Runner {
             );
         } else {
             self.fail("chaos-class-refused", failures.join("; "));
+        }
+        Ok(())
+    }
+
+    /// EDNS version negotiation (audit A06): a version-0 OPT must be answered
+    /// normally with an OPT echo, and any higher version must be answered
+    /// BADVERS (full rcode 16, extended rcode in the OPT) with version 0 —
+    /// decided locally, so the verdict cannot flip with the winning upstream.
+    fn edns_version_negotiation(&mut self) -> Result<(), String> {
+        let domain = self.env_or("FORWARD_PROBE_DOMAIN", "example.com");
+        let mut failures = Vec::new();
+        let mut details = Vec::new();
+
+        match self.dns_probe_edns(&domain, 0) {
+            Ok(probe)
+                if probe.rcode == 0
+                    && probe.answers > 0
+                    && probe.edns_version == Some(0)
+                    && probe.has_opt =>
+            {
+                details.push(format!(
+                    "v0=NOERROR/{} answers/opt v0 payload echoed",
+                    probe.answers
+                ));
+            }
+            Ok(probe) => failures.push(format!(
+                "v0 rcode={} answers={} opt={} version={:?} (want NOERROR with answers and a v0 OPT)",
+                probe.rcode, probe.answers, probe.has_opt, probe.edns_version
+            )),
+            Err(err) => failures.push(format!("v0: {err}")),
+        }
+
+        for version in [1_u8, 7] {
+            match self.dns_probe_edns(&domain, version) {
+                Ok(probe)
+                    if probe.full_rcode == 16
+                        && probe.answers == 0
+                        && probe.edns_version == Some(0) =>
+                {
+                    details.push(format!("v{version}=BADVERS"));
+                }
+                Ok(probe) => failures.push(format!(
+                    "v{version} rcode={} answers={} version={:?} (want BADVERS 16, no answers, v0 OPT)",
+                    probe.full_rcode, probe.answers, probe.edns_version
+                )),
+                Err(err) => failures.push(format!("v{version}: {err}")),
+            }
+        }
+
+        if failures.is_empty() {
+            self.ok(
+                "edns-version-negotiation",
+                format!("{domain}: {}", details.join(" ")),
+            );
+        } else {
+            self.fail("edns-version-negotiation", failures.join("; "));
         }
         Ok(())
     }
@@ -1569,6 +1651,7 @@ pub(crate) fn target_dnssec_probe(host: &str, domain: &str) -> Result<DnsProbe, 
         1,
         0x0110,
         0x8000,
+        0,
         Duration::from_secs(2),
     )
 }
@@ -1580,7 +1663,7 @@ fn udp_dns_probe(
     query_type: u16,
     timeout: Duration,
 ) -> Result<DnsProbe, String> {
-    udp_dns_probe_options(host, port, domain, query_type, 1, 0x0100, 0, timeout)
+    udp_dns_probe_options(host, port, domain, query_type, 1, 0x0100, 0, 0, timeout)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1592,6 +1675,7 @@ fn udp_dns_probe_options(
     query_class: u16,
     request_flags: u16,
     edns_flags: u16,
+    edns_version: u8,
     timeout: Duration,
 ) -> Result<DnsProbe, String> {
     if host.is_empty() || domain.is_empty() {
@@ -1618,7 +1702,9 @@ fn udp_dns_probe_options(
     packet.push(0);
     packet.extend_from_slice(&41_u16.to_be_bytes());
     packet.extend_from_slice(&1232_u16.to_be_bytes());
-    packet.extend_from_slice(&(edns_flags as u32).to_be_bytes());
+    packet.extend_from_slice(
+        &((u32::from(edns_version) << 16) | u32::from(edns_flags)).to_be_bytes(),
+    );
     packet.extend_from_slice(&0_u16.to_be_bytes());
 
     socket
@@ -1669,6 +1755,8 @@ fn parse_dns_probe_response(buf: &[u8]) -> Result<DnsProbe, String> {
     let mut authority_soa_minimum = None;
     let mut has_rrsig = false;
     let mut has_opt = false;
+    let mut edns_version = None;
+    let mut edns_ext_rcode = None;
     for index in 0..(ancount as usize + nscount as usize + arcount as usize) {
         let owner_is_root = buf.get(offset) == Some(&0);
         skip_dns_name(buf, &mut offset)?;
@@ -1709,6 +1797,8 @@ fn parse_dns_probe_response(buf: &[u8]) -> Result<DnsProbe, String> {
         has_rrsig |= rr_type == 46;
         if index >= ancount as usize + nscount as usize && rr_type == 41 {
             has_opt = true;
+            edns_version = Some(((ttl >> 16) & 0xFF) as u8);
+            edns_ext_rcode = Some(((ttl >> 24) & 0xFF) as u8);
             let mut option_offset = offset;
             while option_offset + 4 <= end {
                 let code = u16::from_be_bytes([buf[option_offset], buf[option_offset + 1]]);
@@ -1730,8 +1820,12 @@ fn parse_dns_probe_response(buf: &[u8]) -> Result<DnsProbe, String> {
         offset = end;
     }
 
+    let rcode = (flags & 0x000f) as u8;
     Ok(DnsProbe {
-        rcode: (flags & 0x000f) as u8,
+        rcode,
+        full_rcode: edns_ext_rcode.map_or(u16::from(rcode), |ext| {
+            (u16::from(ext) << 4) | u16::from(rcode)
+        }),
         flags,
         answers: ancount,
         authorities: nscount,
@@ -1742,6 +1836,7 @@ fn parse_dns_probe_response(buf: &[u8]) -> Result<DnsProbe, String> {
         authority_soa_minimum,
         has_rrsig,
         has_opt,
+        edns_version,
         ede,
     })
 }

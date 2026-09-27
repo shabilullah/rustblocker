@@ -8,7 +8,10 @@
 
 mod common;
 
-use common::{MockResponseHandler, make_handler, make_request, make_request_with_class};
+use common::{
+    MockResponseHandler, make_handler, make_request, make_request_with_class,
+    make_request_with_edns,
+};
 use hickory_net::runtime::TokioTime;
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
@@ -269,5 +272,95 @@ async fn allowlist_wins_over_blocklist_for_same_domain() {
         query_log.counters(),
         (1, 0, 1, 0, 0),
         "allowlist precedence must record an allowed action"
+    );
+}
+
+// --- EDNS version negotiation (RFC 6891 §6.1.3) ---
+
+#[tokio::test]
+async fn edns_version_above_zero_is_answered_badvers() {
+    // example.com is neither blocked nor rewritten: without the guard the query
+    // would be forwarded and the verdict would depend on the upstream's own
+    // EDNS version handling (Cloudflare answers normally, Quad9 answers
+    // BADVERS) instead of ours.
+    for version in [1_u8, 7] {
+        let (handler, _) = make_handler(&[], &[], &[]);
+        let req = make_request_with_edns("example.com", RecordType::A, version, 1232, false);
+        let mock = MockResponseHandler::new();
+        let _ = handler
+            .handle_request::<_, TokioTime>(&req, mock.clone())
+            .await;
+        let message = mock.message();
+        // hickory decodes wire rcode 16 back as `BADSIG` (the TSIG alias of the
+        // same value), so compare the numeric rcode, not the variant.
+        let code = message.metadata.response_code;
+        assert_eq!(
+            (u16::from(code.high()) << 4) | u16::from(code.low()),
+            16,
+            "OPT version {version} must be answered BADVERS"
+        );
+        assert_eq!(mock.answer_count(), 0, "BADVERS carries no answers");
+        let edns = message.edns.as_ref().expect("BADVERS requires an OPT RR");
+        assert_eq!(edns.version(), 0, "advertised version must be 0");
+        assert_eq!(edns.rcode_high(), 1, "high half of the rcode 16");
+        assert_eq!(edns.max_payload(), 1232, "client payload is echoed");
+    }
+}
+
+#[tokio::test]
+async fn edns_version_zero_still_takes_the_normal_path() {
+    let (handler, _) = make_handler(&["ads.example.com"], &[], &[]);
+    let req = make_request_with_edns("ads.example.com", RecordType::A, 0, 1232, false);
+    let mock = MockResponseHandler::new();
+    let _ = handler
+        .handle_request::<_, TokioTime>(&req, mock.clone())
+        .await;
+    let message = mock.message();
+    assert_eq!(message.metadata.response_code, ResponseCode::NXDomain);
+    assert_eq!(message.edns.as_ref().map(|edns| edns.version()), Some(0));
+}
+
+#[tokio::test]
+async fn local_responses_echo_the_request_opt() {
+    // RFC 6891 §6.1.1: locally generated responses must carry an OPT RR too.
+    let (handler, _) = make_handler(
+        &["ads.example.com"],
+        &[],
+        &[("custom.example.com", Some("192.0.2.123"), None)],
+    );
+
+    // Rewrite answer, sinkhole NXDOMAIN, and non-IN refusal each echo the OPT
+    // (version 0) and copy the DO bit back (RFC 6891 §6.2.6).
+    let in_class = [
+        ("custom.example.com", RecordType::A, ResponseCode::NoError),
+        ("ads.example.com", RecordType::A, ResponseCode::NXDomain),
+    ];
+    for (name, qtype, expected) in in_class {
+        let req = make_request_with_edns(name, qtype, 0, 1232, true);
+        let mock = MockResponseHandler::new();
+        let _ = handler
+            .handle_request::<_, TokioTime>(&req, mock.clone())
+            .await;
+        let message = mock.message();
+        assert_eq!(message.metadata.response_code, expected, "{name} rcode");
+        let edns = message
+            .edns
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name} must echo an OPT RR"));
+        assert_eq!(edns.version(), 0, "{name}: echoed version must be 0");
+        assert!(edns.flags().dnssec_ok, "{name}: DO bit must be copied");
+    }
+
+    let req = make_request_with_class("version.bind", RecordType::TXT, DNSClass::CH);
+    let mock = MockResponseHandler::new();
+    let _ = handler
+        .handle_request::<_, TokioTime>(&req, mock.clone())
+        .await;
+    assert_eq!(mock.response_code(), ResponseCode::Refused);
+    let message = mock.message();
+    assert_eq!(
+        message.edns.as_ref().map(|edns| edns.version()),
+        Some(0),
+        "REFUSED must echo an OPT with version 0"
     );
 }

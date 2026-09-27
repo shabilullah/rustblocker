@@ -141,6 +141,33 @@ pub fn make_request_with_class(
     .unwrap()
 }
 
+/// Build a DNS `Request` carrying an OPT RR with an explicit version, DNSSEC OK
+/// flag, and advertised UDP payload size (RFC 6891 negotiation).
+pub fn make_request_with_edns(
+    name: &str,
+    query_type: RecordType,
+    edns_version: u8,
+    edns_payload: u16,
+    dnssec_ok: bool,
+) -> Request {
+    let mut msg = Message::new(0x1234, MessageType::Query, OpCode::Query);
+    msg.metadata.recursion_desired = true;
+    let query = Query::query(Name::from_ascii(format!("{}.", name)).unwrap(), query_type);
+    msg.add_query(query);
+    let mut edns = hickory_proto::op::Edns::new();
+    edns.set_version(edns_version)
+        .set_max_payload(edns_payload)
+        .set_dnssec_ok(dnssec_ok);
+    msg.set_edns(edns);
+    let bytes = msg.to_vec().expect("encode failed");
+    Request::from_bytes(
+        bytes,
+        "127.0.0.1:12345".parse::<SocketAddr>().unwrap(),
+        Protocol::Udp,
+    )
+    .unwrap()
+}
+
 /// Build a `DomainStore` pre-loaded via `insert` (so wildcards route correctly).
 pub fn make_store(domains: &[&str]) -> DomainStore {
     let mut store = DomainStore::default();

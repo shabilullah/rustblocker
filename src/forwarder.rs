@@ -7,7 +7,9 @@ use anyhow::{Context, Result};
 use futures::future::{BoxFuture, FutureExt};
 use futures::stream::{FuturesUnordered, StreamExt};
 use hickory_net::NetError;
-use hickory_net::proto::op::{DnsRequest, DnsRequestOptions, DnsResponse, Message, ResponseCode};
+use hickory_net::proto::op::{
+    DnsRequest, DnsRequestOptions, DnsResponse, Edns, Message, ResponseCode,
+};
 use hickory_net::runtime::TokioRuntimeProvider;
 use hickory_net::tcp::TcpClientStream;
 use hickory_net::udp::UdpClientStream;
@@ -636,10 +638,20 @@ fn downstream_message(
     client_edns: Option<&hickory_proto::op::Edns>,
 ) -> Message {
     message.metadata.id = request_id;
-    if let (Some(client_edns), Some(upstream_edns)) = (client_edns, &mut message.edns) {
-        upstream_edns.set_max_payload(upstream_edns.max_payload().min(client_edns.max_payload()));
-    } else if client_edns.is_none() {
-        message.edns = None;
+    match (client_edns, &mut message.edns) {
+        (Some(client_edns), Some(upstream_edns)) => {
+            upstream_edns
+                .set_max_payload(upstream_edns.max_payload().min(client_edns.max_payload()));
+        }
+        (Some(_), None) => {
+            // RFC 6891 §6.1.1: an OPT in the request requires one in the
+            // response. Upstreams that drop EDNS would otherwise make us relay
+            // a plain response to an EDNS client.
+            let mut edns = Edns::new();
+            edns.set_version(0).set_max_payload(512);
+            message.edns = Some(edns);
+        }
+        (None, _) => message.edns = None,
     }
     message
 }
@@ -721,7 +733,8 @@ async fn send_servfail(
     request: &hickory_server::server::Request,
     response_handle: &mut impl hickory_server::server::ResponseHandler,
 ) -> Result<ResponseInfo> {
-    let builder = MessageResponseBuilder::from_message_request(request);
+    let response_edns = crate::handler::response_edns(request, None);
+    let builder = crate::handler::local_builder(request, response_edns.as_ref());
     let response = builder.error_msg(&request.metadata, ResponseCode::ServFail);
     let info = response_handle.send_response(response).await?;
     Ok(info)

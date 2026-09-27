@@ -147,6 +147,8 @@ A background task checks every 24 hours for certificates expiring within 7 days 
 
 Queries in any class other than `IN` are answered `REFUSED` locally and are never forwarded. This blocks the standard `version.bind` / `version.server` / `id.server` / `hostname.bind` CHAOS-class probes that DNS auditors use to fingerprint resolvers, which would otherwise return the upstream resolver's identity string.
 
+EDNS (RFC 6891) is handled locally rather than relayed. A query whose OPT advertises a version above 0 is answered `BADVERS` (full rcode 16) by RustBlocker itself, so the verdict cannot depend on which upstream wins the forward race — Cloudflare ignores an unknown version and answers normally, Quad9 returns BADVERS. Every locally generated response (rewrite, sinkhole, `REFUSED`, `FORMERR`, `SERVFAIL`, `BADVERS`) echoes an OPT with version 0, the client's advertised payload (minimum 512) and the DO bit copied back, as §6.1.1 and §6.2.6 require.
+
 ## Network Access Control
 
 RustBlocker has two layers of network access control:
