@@ -148,6 +148,8 @@ Failed blocking database operations return HTTP 500 with a JSON `error` string. 
 | `POST` | `/api/auth/logout` | Clear session cookie |
 | `GET` | `/api/auth/check` | Check active session |
 | `PUT` | `/api/auth/password` | Change admin password |
+| `GET` | `/api/dns/cache` | Response cache counters (entries, hits, misses, evictions, hit ratio) |
+| `POST` | `/api/dns/cache/flush` | Drop every cached answer and return how many were removed |
 | `GET` | `/api/settings` | Get settings |
 | `PUT` | `/api/settings` | Update one setting |
 | `GET` | `/api/upstreams` | List upstream servers |

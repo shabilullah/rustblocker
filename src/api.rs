@@ -1683,6 +1683,53 @@ async fn get_dns_concurrency(
     }))
 }
 
+/// GET /api/dns/cache — live response cache metrics.
+async fn get_dns_cache(
+    req: HttpRequest,
+    acl: web::Data<SharedAcl>,
+    forwarder: web::Data<Arc<RwLock<ParallelForwarder>>>,
+) -> impl Responder {
+    if !check_acl(&req, &acl) {
+        return HttpResponse::Forbidden().json(serde_json::json!({"error": "access denied"}));
+    }
+    let stats = forwarder.read().cache().stats();
+    HttpResponse::Ok().json(cache_stats_json(&stats))
+}
+
+/// POST /api/dns/cache/flush — drop every cached answer.
+///
+/// Cached answers are only ever as fresh as the upstreams that produced them: a
+/// stale or filtered reply that arrived before the zone was corrected stays in
+/// front of clients until its TTL runs out. Flushing forces the next query for
+/// each name to ask upstream again.
+async fn flush_dns_cache(
+    req: HttpRequest,
+    acl: web::Data<SharedAcl>,
+    forwarder: web::Data<Arc<RwLock<ParallelForwarder>>>,
+) -> impl Responder {
+    if !check_acl(&req, &acl) {
+        return HttpResponse::Forbidden().json(serde_json::json!({"error": "access denied"}));
+    }
+    let flushed = forwarder.read().flush_cache();
+    let stats = forwarder.read().cache().stats();
+    HttpResponse::Ok().json(serde_json::json!({
+        "flushed": flushed,
+        "cache": cache_stats_json(&stats),
+    }))
+}
+
+fn cache_stats_json(stats: &crate::cache::CacheStats) -> serde_json::Value {
+    serde_json::json!({
+        "entries": stats.entries,
+        "hits": stats.hits,
+        "misses": stats.misses,
+        "insertions": stats.insertions,
+        "evictions": stats.evictions,
+        "uncacheable": stats.uncacheable,
+        "hit_ratio_pct": stats.hit_ratio_pct(),
+    })
+}
+
 // --- Update ---
 
 /// GET /api/version — public, no ACL check.
@@ -1943,6 +1990,8 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/health", web::get().to(health))
             .route("/version", web::get().to(get_version))
             .route("/dns/concurrency", web::get().to(get_dns_concurrency))
+            .route("/dns/cache", web::get().to(get_dns_cache))
+            .route("/dns/cache/flush", web::post().to(flush_dns_cache))
             .route("/auth/check", web::get().to(auth_check))
             .route("/auth/login", web::post().to(login))
             .route("/auth/logout", web::post().to(logout))
