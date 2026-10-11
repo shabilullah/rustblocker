@@ -21,7 +21,9 @@ use hickory_server::zone_handler::MessageResponseBuilder;
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
+use crate::cache::{CacheKey, ResponseCache, is_unusable_negative};
 use crate::config::UpstreamConfig;
+use crate::lists::normalize_domain;
 
 pub const DEFAULT_HEDGE_DELAY_MS: u64 = 75;
 const DEFAULT_MAX_ADAPTIVE_PARALLEL: usize = 2;
@@ -173,6 +175,9 @@ pub struct ParallelForwarder {
     clients: Arc<Vec<UpstreamClient>>,
     addresses: Arc<Vec<String>>,
     health: Arc<Vec<UpstreamHealth>>,
+    /// Empty at startup; emptied again by [`ParallelForwarder::reload`] because
+    /// changing the upstream list is how a wrong answer gets corrected.
+    cache: Arc<ResponseCache>,
     timeout: Duration,
     strategy: ForwardStrategy,
     hedge_delay: Duration,
@@ -185,6 +190,7 @@ impl Clone for ParallelForwarder {
             clients: self.clients.clone(),
             addresses: self.addresses.clone(),
             health: self.health.clone(),
+            cache: self.cache.clone(),
             timeout: self.timeout,
             strategy: self.strategy,
             hedge_delay: self.hedge_delay,
@@ -244,6 +250,7 @@ impl ParallelForwarder {
             health: Arc::new((0..clients.len()).map(|_| UpstreamHealth::new()).collect()),
             clients: Arc::new(clients),
             addresses: Arc::new(addresses),
+            cache: Arc::new(ResponseCache::default()),
             timeout,
             strategy,
             hedge_delay: Duration::from_millis(hedge_delay_ms),
@@ -252,6 +259,10 @@ impl ParallelForwarder {
     }
     /// Reload upstream resolvers from a fresh config list.
     /// Called after adding/removing upstreams via the web API.
+    ///
+    /// The cache is emptied: the reason to change upstreams is usually that the
+    /// ones in place answered something wrong, and replaying their answers for
+    /// the rest of the TTL would hide the fix.
     pub fn reload(
         &mut self,
         upstreams: &[UpstreamConfig],
@@ -266,7 +277,17 @@ impl ParallelForwarder {
         self.timeout = Duration::from_secs(timeout_secs);
         self.strategy = strategy;
         self.hedge_delay = fresh.hedge_delay;
+        self.cache.flush();
         Ok(())
+    }
+
+    pub fn cache(&self) -> &Arc<ResponseCache> {
+        &self.cache
+    }
+
+    /// Drop every cached answer, returning how many entries were removed.
+    pub fn flush_cache(&self) -> usize {
+        self.cache.flush()
     }
 
     /// Update the upstream timeout without rebuilding resolvers.
@@ -357,6 +378,21 @@ impl ParallelForwarder {
         );
 
         let start = Instant::now();
+        if let Some(key) = cache_key_for(request)
+            && let Some(message) = self.cache.get(&key)
+        {
+            let latency_us = start.elapsed().as_micros() as u64;
+            return self
+                .send_message(
+                    request,
+                    &mut response_handle,
+                    "cache".to_string(),
+                    message,
+                    latency_us,
+                )
+                .await;
+        }
+
         if self.clients.len() == 1 {
             return self
                 .resolve_one(request, &mut response_handle, upstream_request, start)
@@ -393,6 +429,18 @@ impl ParallelForwarder {
 
         match timeout(self.timeout, client.query(upstream_request)).await {
             Ok(Ok(response)) => {
+                if is_unusable_negative(&response) {
+                    // Only one upstream is configured, so there is nothing to
+                    // compare against: relay it, but say so. A resolver that
+                    // answers this way cannot be validated by asking again.
+                    warn!(
+                        "Upstream {} answered a negative without the zone SOA; relaying it because no other upstream is configured",
+                        self.addresses
+                            .first()
+                            .map(String::as_str)
+                            .unwrap_or("unknown")
+                    );
+                }
                 let latency_us = start.elapsed().as_micros() as u64;
                 self.record_success(0, latency_us);
                 self.send_upstream_response(request, response_handle, 0, response, latency_us)
@@ -423,6 +471,10 @@ impl ParallelForwarder {
     ) -> Result<ResolveResult> {
         let result = timeout(self.timeout, async {
             let mut last_err: Option<NetError> = None;
+            // First negative without the zone SOA, kept as a last resort so a
+            // filtering upstream that omits the SOA still gets to answer when no
+            // other upstream can.
+            let mut rejected: Option<(usize, DnsResponse)> = None;
             let mut futs: FuturesUnordered<LookupFuture> = self
                 .clients
                 .iter()
@@ -434,6 +486,15 @@ impl ParallelForwarder {
             while let Some((idx, result)) = futs.next().await {
                 match result {
                     Ok(response) => {
+                        if is_unusable_negative(&response) {
+                            debug!(
+                                "Upstream {} answered a negative without the zone SOA; waiting for another upstream",
+                                self.addresses.get(idx).map(String::as_str).unwrap_or("unknown")
+                            );
+                            self.record_failure(idx);
+                            rejected.get_or_insert((idx, response));
+                            continue;
+                        }
                         let latency_us = start.elapsed().as_micros() as u64;
                         self.record_success(idx, latency_us);
                         return self
@@ -453,6 +514,14 @@ impl ParallelForwarder {
                         last_err = Some(error);
                     }
                 }
+            }
+            if let Some((idx, response)) = rejected {
+                warn!("All upstreams answered negatives without the zone SOA; relaying the first");
+                let latency_us = start.elapsed().as_micros() as u64;
+                return self
+                    .send_upstream_response(request, response_handle, idx, response, latency_us)
+                    .await
+                    .map_err(ForwardAttemptError::Response);
             }
             Err(ForwardAttemptError::Upstream(last_err))
         })
@@ -507,6 +576,10 @@ impl ParallelForwarder {
             let mut next = 0usize;
             let mut launched = Vec::with_capacity(max_parallel);
             let mut last_err: Option<NetError> = None;
+            // First negative without the zone SOA, kept as a last resort so a
+            // filtering upstream that omits the SOA still gets to answer when no
+            // other upstream can.
+            let mut rejected: Option<(usize, DnsResponse)> = None;
             let mut hedge_delay = Box::pin(tokio::time::sleep(self.hedge_delay));
 
             let launch = |idx: usize,
@@ -524,6 +597,22 @@ impl ParallelForwarder {
             loop {
                 if in_flight.is_empty() {
                     if next >= order.len() {
+                        if let Some((idx, response)) = rejected {
+                            warn!(
+                                "All upstreams answered negatives without the zone SOA; relaying the first"
+                            );
+                            let latency_us = start.elapsed().as_micros() as u64;
+                            return self
+                                .send_upstream_response(
+                                    request,
+                                    response_handle,
+                                    idx,
+                                    response,
+                                    latency_us,
+                                )
+                                .await
+                                .map_err(ForwardAttemptError::Response);
+                        }
                         return Err(ForwardAttemptError::Upstream(last_err));
                     }
                     launch(order[next], &mut in_flight, &mut launched);
@@ -535,6 +624,15 @@ impl ParallelForwarder {
                     resolved = in_flight.next() => {
                         match resolved {
                             Some((idx, Ok(response))) => {
+                                if is_unusable_negative(&response) {
+                                    debug!(
+                                        "Upstream {} answered a negative without the zone SOA; hedging with another upstream",
+                                        self.addresses.get(idx).map(String::as_str).unwrap_or("unknown")
+                                    );
+                                    self.record_failure(idx);
+                                    rejected.get_or_insert((idx, response));
+                                    continue;
+                                }
                                 let latency_us = start.elapsed().as_micros() as u64;
                                 self.record_success(idx, latency_us);
                                 self.record_hedged_misses(&launched, idx, latency_us);
@@ -607,11 +705,29 @@ impl ParallelForwarder {
         latency_us: u64,
     ) -> Result<ResolveResult> {
         let resolver = response_label(&response, self.addresses.get(idx));
-        let mut message = downstream_message(
-            response.into_message(),
-            request.metadata.id,
-            request.edns.as_ref(),
-        );
+        let message = response.into_message();
+        if let Some(key) = cache_key_for(request) {
+            // Cache the pristine upstream answer: the per-client EDNS rewrite and
+            // the truncation below are specific to this request, and a hit
+            // replays them for whatever client asks next.
+            self.cache.insert(key, &message);
+        }
+        self.send_message(request, response_handle, resolver, message, latency_us)
+            .await
+    }
+
+    /// Send `message` to the client, adapting the OPT payload and truncation to
+    /// this request. Shared by upstream answers and cache hits so a hit cannot
+    /// drift from a fresh answer.
+    async fn send_message(
+        &self,
+        request: &hickory_server::server::Request,
+        response_handle: &mut impl ResponseHandler,
+        resolver: String,
+        message: Message,
+        latency_us: u64,
+    ) -> Result<ResolveResult> {
+        let mut message = downstream_message(message, request.metadata.id, request.edns.as_ref());
         if request.protocol() == Protocol::Udp {
             let payload = request.edns.as_ref().map_or(512, Edns::max_payload);
             reserve_opt_space(request, &mut message, payload);
@@ -823,6 +939,24 @@ fn upstream_request(
     options.recursion_desired = message.metadata.recursion_desired;
     DnsRequest::new(message, options)
 }
+/// Cache identity of a client request: its normalized question plus whether it
+/// asked for DNSSEC records. The name is lowercased so two clients asking the
+/// same name in different case share an entry, and the class is part of the key
+/// because the handler refuses anything but IN only after this point.
+fn cache_key_for(request: &hickory_server::server::Request) -> Option<CacheKey> {
+    let query = request.queries.queries().first()?;
+    let dnssec_ok = request
+        .edns
+        .as_ref()
+        .is_some_and(|edns| edns.flags().dnssec_ok);
+    Some(CacheKey::new(
+        &normalize_domain(&query.name().to_string()),
+        query.query_type(),
+        u16::from(query.query_class()),
+        dnssec_ok,
+    ))
+}
+
 fn response_label(response: &DnsResponse, address: Option<&String>) -> String {
     match response.metadata.response_code {
         ResponseCode::NoError if response.answers.is_empty() => "nodata".to_string(),
@@ -966,11 +1100,14 @@ mod tests {
     }
 
     fn test_request(name: &str) -> hickory_server::server::Request {
+        test_request_for(name, RecordType::TXT)
+    }
+
+    fn test_request_for(name: &str, record_type: RecordType) -> hickory_server::server::Request {
         let mut message = Message::query();
-        message.queries.push(Query::query(
-            Name::from_ascii(name).unwrap(),
-            RecordType::TXT,
-        ));
+        message
+            .queries
+            .push(Query::query(Name::from_ascii(name).unwrap(), record_type));
         let bytes = message.to_vec().expect("encode test request");
         hickory_server::server::Request::from_bytes(
             bytes,
@@ -978,6 +1115,52 @@ mod tests {
             Protocol::Udp,
         )
         .expect("parse test request")
+    }
+
+    #[test]
+    fn cache_keys_are_case_insensitive_and_per_question() {
+        let upper = cache_key_for(&test_request_for("Example.COM.", RecordType::A)).expect("key");
+        let lower = cache_key_for(&test_request_for("example.com.", RecordType::A)).expect("key");
+        let aaaa = cache_key_for(&test_request_for("example.com.", RecordType::AAAA)).expect("key");
+
+        assert_eq!(
+            upper, lower,
+            "one name asked in two cases must share one entry"
+        );
+        assert_eq!(lower.name(), "example.com");
+        assert_ne!(lower, aaaa, "the record type is part of the key");
+    }
+
+    #[tokio::test]
+    async fn cache_hits_reuse_the_answer_without_touching_the_upstream() {
+        // A forwarder with an unreachable upstream still answers from its cache:
+        // the lookup never reaches the client's question.
+        let forwarder = ParallelForwarder::new(
+            &[UpstreamConfig {
+                address: "192.0.2.1".to_string(),
+                port: Some(53),
+            }],
+            1,
+        )
+        .expect("forwarder");
+        let request = test_request_for("cached.example.com.", RecordType::A);
+        let key = cache_key_for(&request).expect("key");
+        let mut answer = Message::response(9, hickory_proto::op::OpCode::Query);
+        answer.answers.push(record(
+            "cached.example.com",
+            300,
+            RData::A(A::from(Ipv4Addr::new(192, 0, 2, 7))),
+        ));
+        assert!(forwarder.cache().insert(key.clone(), &answer));
+
+        let hit = forwarder.cache().get(&key).expect("cache hit");
+        assert_eq!(
+            &hit.answers[0].data,
+            &RData::A(A::from(Ipv4Addr::new(192, 0, 2, 7)))
+        );
+        assert_eq!(forwarder.cache().stats().hits, 1);
+        assert_eq!(forwarder.flush_cache(), 1);
+        assert!(forwarder.cache().get(&key).is_none());
     }
 
     #[test]

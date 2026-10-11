@@ -3,6 +3,7 @@ pub mod acme;
 pub mod activity;
 pub mod api;
 pub mod auth;
+pub mod cache;
 pub mod cloudflare;
 pub mod config;
 pub mod db;

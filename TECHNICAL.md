@@ -8,6 +8,8 @@ This file contains the technical, build, test, storage, API, and deployment deta
 - **Allowlist**: bypass blocklist for specific domains
 - **DNS Rewrite**: return custom IPs for specific domains
 - **Parallel Forwarding**: races queries across multiple upstream resolvers
+- **Response cache**: forwarded answers are cached for the TTL the upstream published (RFC 2308 §5 for negatives, capped at 1 day positive and 1 hour negative), replayed with the TTL that is left, and flushed from **Settings → DNS Cache** or `POST /api/dns/cache/flush`; blocklist, allowlist and rewrite checks run before the cache, so list edits still apply to the next query, and the DO bit is part of the key so a validating client's answer is never replayed to a plain one
+- **Negative answer guard**: an NXDOMAIN or NODATA that carries no zone SOA (RFC 2308 §2.2) is not a cacheable statement about the zone, so it is treated as an upstream failure and another upstream is asked; if every upstream answers that way the first answer is relayed rather than replaced with SERVFAIL. An RFC 8914 Blocked/Censored/Filtered extended error marks a deliberate policy answer and is accepted without the SOA
 - **UDP + TCP**: listens on both protocols simultaneously
 - **Non-IN class refusal**: CHAOS-class identity probes (`version.bind`, `version.server`, `id.server`, `hostname.bind`) and any other non-IN class get REFUSED locally instead of being forwarded, so upstream resolver identity strings never leak through this server
 - **EDNS version negotiation**: an OPT advertising a version above 0 is answered BADVERS locally (full rcode 16) instead of being relayed, and every locally generated response echoes an OPT with version 0, the client's payload (minimum 512) and the DO bit

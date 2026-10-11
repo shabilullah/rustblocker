@@ -151,6 +151,10 @@ EDNS (RFC 6891) is handled locally rather than relayed. A query whose OPT advert
 
 Upstream queries always advertise RustBlocker's own 1232 byte buffer, never the client's, so an upstream never truncates on a client's behalf: the whole answer comes back and RustBlocker truncates per client. A 512 byte client gets `TC=1` within 512 bytes and the full answer when it retries over TCP, while a client that sends no OPT at all gets the RFC 1035 cap of 512 bytes and no OPT back.
 
+Answers that carry no zone SOA are not trusted as negatives. A resolver that answers NXDOMAIN or NODATA without the SOA that would let anyone cache it (RFC 2308 §2.2) is either stale or filtering, so RustBlocker asks another upstream instead of letting the emptiest answer win the race — a LAN router that answers in a millisecond would otherwise beat a public resolver that answers with addresses in five. An extended DNS error of Blocked, Censored or Filtered counts as a deliberate policy answer and is passed through.
+
+Forwarded answers are cached for the TTL the upstream published, up to one day for a positive answer and one hour for a negative one, and replayed with the TTL that is left. The cache only short-circuits the upstream leg: rewrites, the allowlist and the blocklist are checked first, so a list edit still takes effect on the next query, and it is emptied whenever the upstream list changes. **Settings → DNS Cache** shows entries, hits, misses and hit ratio, and flushes the cache when a zone was corrected upstream and clients are still being served the old answer.
+
 ## Network Access Control
 
 RustBlocker has two layers of network access control:
