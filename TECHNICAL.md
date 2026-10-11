@@ -358,6 +358,16 @@ The `genpass` proof runs the deployed binary against an isolated temporary datab
 
 After a full build and deploy, the `version` proof checks that `/api/version` reports the package version compiled into the runner.
 
+The `dns-response-cache` proof covers the response cache and the negative-answer guard. It uploads the runner binary itself and starts two mock upstreams on the deployed host over loopback:
+
+```bash
+# Started by the proof; can also be run by hand against a throwaway instance.
+xtask mock-upstream --listen 127.0.0.1:55453 --role bad  --tag TAG --proxy 1.1.1.1:53
+xtask mock-upstream --listen 127.0.0.1:55454 --role good --tag TAG --proxy 1.1.1.1:53 --delay-ms 40
+```
+
+`--role bad` answers the probe names with a negative that carries no zone SOA and no delay, so it wins every race; `--role good` answers them correctly after `--delay-ms`. Every other name is proxied to `--proxy`, so the node keeps resolving real names while the proof owns its upstream list. The proof fails if the SOA-less negative is served instead of the address, if a repeated question reaches upstream again instead of the cache, if the flush leaves entries behind, or if a negative that names its zone is altered.
+
 ## Docker Multi-Stage Build
 
 ```dockerfile

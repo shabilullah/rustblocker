@@ -4,6 +4,8 @@ mod api_smoke;
 mod baselines;
 #[path = "xtask/core.rs"]
 mod core;
+#[path = "xtask/mock_upstream.rs"]
+mod mock_upstream;
 #[path = "xtask/stress_https.rs"]
 mod stress_https;
 
@@ -25,6 +27,7 @@ fn run() -> Result<(), String> {
 
     match command.as_str() {
         "mock-deploy" => core::mock_deploy(args.collect()),
+        "mock-upstream" => mock_upstream::run(args.collect()),
         "help" | "--help" | "-h" => {
             usage();
             Ok(())
@@ -40,6 +43,9 @@ fn usage() {
     eprintln!("usage:");
     eprintln!(
         "  cargo run --bin xtask -- mock-deploy [--report-dir=DIR] [--compare=SUMMARY_JSON] [--skip-build] [--skip-deploy] [--timeout=SECONDS]"
+    );
+    eprintln!(
+        "  cargo run --bin xtask -- mock-upstream --listen ADDR --role bad|good --tag TAG [--proxy ADDR] [--delay-ms N]"
     );
     eprintln!("  runs native Rust mock-deploy scaffold; reads scripts/.deployenv");
 }

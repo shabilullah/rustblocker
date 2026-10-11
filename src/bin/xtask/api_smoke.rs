@@ -1,5 +1,6 @@
 use crate::core::{
-    ResourceSnapshot, Runner, target_dns_probe, target_dns_probe_port, target_dnssec_probe,
+    DnsProbe, ResourceSnapshot, Runner, target_dns_probe, target_dns_probe_port,
+    target_dnssec_probe,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -26,6 +27,7 @@ pub fn run(r: &mut Runner) -> Result<(), String> {
     allowlist_stats(r, &cfg);
     upstream_protocol_fidelity(r, &cfg);
     configured_upstream_port(r, &cfg);
+    dns_response_cache(r, &cfg);
     update_detection(r);
     db_concurrency(r, &cfg);
     list_mutation_serialization(r, &cfg);
@@ -71,6 +73,10 @@ struct SmokeConfig {
     query_log_prune_wal_max_bytes: u64,
     query_log_prune_baseline_file: String,
     mock_query_log_prune_baseline: bool,
+    mock_dns_cache_proof: bool,
+    dns_cache_bad_port: u16,
+    dns_cache_good_port: u16,
+    dns_cache_delay_ms: u64,
     stress_install_sqlite3: bool,
     sinkhole_ipv4: String,
     mock_build_id: String,
@@ -124,6 +130,10 @@ impl SmokeConfig {
                 .env("QUERY_LOG_PRUNE_BASELINE_FILE")
                 .unwrap_or_else(|| "target/mock-query-log-prune-baseline.json".to_string()),
             mock_query_log_prune_baseline: env_bool_or(r, "MOCK_QUERY_LOG_PRUNE_BASELINE", true),
+            mock_dns_cache_proof: env_bool_or(r, "MOCK_DNS_CACHE_PROOF", true),
+            dns_cache_bad_port: r.env_u64_or("MOCK_DNS_CACHE_BAD_PORT", 55_453) as u16,
+            dns_cache_good_port: r.env_u64_or("MOCK_DNS_CACHE_GOOD_PORT", 55_454) as u16,
+            dns_cache_delay_ms: r.env_u64_or("MOCK_DNS_CACHE_DELAY_MS", 40),
             stress_install_sqlite3: env_bool_or(r, "STRESS_INSTALL_SQLITE3", true),
             sinkhole_ipv4,
             mock_build_id: r
@@ -1176,6 +1186,384 @@ fn configured_upstream_port(r: &mut Runner, cfg: &SmokeConfig) {
                 invalid_large.map(|response| response.code)
             ),
         );
+    }
+}
+
+/// Prove the forwarded-response cache and the negative-answer guard against two
+/// upstreams that are pointed at the node over loopback: one that answers the
+/// probe names with a negative carrying no zone SOA and no delay, and one that
+/// answers them correctly after a delay.
+///
+/// Without the guard the dishonest upstream wins every race and the node
+/// serves a stale or blocked negative for a name that does resolve. Without the
+/// cache the second identical query reaches upstream again, which the mock
+/// reports by changing its answer.
+fn dns_response_cache(r: &mut Runner, cfg: &SmokeConfig) {
+    if !cfg.mock_dns_cache_proof {
+        r.skip(
+            "dns-response-cache",
+            "hardcoded off (MOCK_DNS_CACHE_PROOF=false)",
+        );
+        return;
+    }
+    let target = match r.detect_target() {
+        Ok(target) => target,
+        Err(error) => {
+            r.fail("dns-response-cache", error);
+            return;
+        }
+    };
+    let local_xtask = crate::core::binary_path(&target).with_file_name("xtask");
+    if !local_xtask.exists() {
+        r.fail(
+            "dns-response-cache",
+            format!("missing mock upstream binary: {}", local_xtask.display()),
+        );
+        return;
+    }
+
+    let upstreams_before = match r.curl_json("GET", "/api/upstreams", None) {
+        Ok(value) => value,
+        Err(error) => {
+            r.fail("dns-response-cache", error);
+            return;
+        }
+    };
+    // The mock proxies everything it does not answer itself, so the node keeps
+    // resolving real names while the proof owns its upstream list.
+    let proxy = upstreams_before
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|upstream| {
+            let address = upstream.get("address").and_then(Value::as_str)?;
+            let port = upstream.get("port").and_then(Value::as_u64)?;
+            Some(format!("{address}:{port}"))
+        })
+        .unwrap_or_else(|| "1.1.1.1:53".to_string());
+
+    let remote_xtask = format!("/tmp/rustblocker-mock-upstream-{}", std::process::id());
+    if let Err(error) = r.scp_to_remote(&local_xtask, &remote_xtask) {
+        r.fail(
+            "dns-response-cache",
+            format!("upload mock upstream: {error}"),
+        );
+        return;
+    }
+    let _ = r.remote_root(&format!("chmod +x {}", shell_quote(&remote_xtask)));
+
+    let mut mocks = Vec::new();
+    for (role, port) in [
+        ("bad", cfg.dns_cache_bad_port),
+        ("good", cfg.dns_cache_good_port),
+    ] {
+        match MockUpstreamProcess::launch(
+            r,
+            &remote_xtask,
+            role,
+            port,
+            &cfg.run_tag,
+            &proxy,
+            cfg.dns_cache_delay_ms,
+        ) {
+            Ok(mock) => mocks.push(mock),
+            Err(error) => {
+                r.fail("dns-response-cache", error);
+                for mock in &mocks {
+                    mock.stop(r);
+                }
+                let _ = r.remote_root(&format!("rm -f {}", shell_quote(&remote_xtask)));
+                return;
+            }
+        }
+    }
+
+    // Point the node at the two mocks, replacing the real upstream list.
+    let existing_ids = upstreams_before
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|upstream| upstream.get("id").and_then(Value::as_u64))
+        .collect::<Vec<_>>();
+    for id in existing_ids {
+        let _ = r.curl_code("DELETE", &format!("/api/upstreams/{id}"), None);
+    }
+    let mut mock_ids = Vec::new();
+    for (role, port) in [
+        ("bad", cfg.dns_cache_bad_port),
+        ("good", cfg.dns_cache_good_port),
+    ] {
+        match r
+            .curl_json(
+                "POST",
+                "/api/upstreams",
+                Some(json!({"address": "127.0.0.1", "port": port})),
+            )
+            .ok()
+            .and_then(|value| json_id(&value))
+        {
+            Some(id) => mock_ids.push((role, id)),
+            None => r.fail(
+                "dns-response-cache",
+                format!("failed to configure mock upstream ({role}) on port {port}"),
+            ),
+        }
+    }
+
+    let outcome = run_cache_probes(r, cfg, &proxy);
+    if let Some(detail) = &outcome.failure {
+        r.fail("dns-response-cache", detail.clone());
+    } else {
+        r.ok(
+            "dns-response-cache",
+            format!(
+                "served {} from the good upstream over the SOA-less negative, replayed it from cache (ttl {}), flushed, then re-queried to {}; negatives with and without SOA {}",
+                outcome.cold_answer.trim(),
+                outcome
+                    .cached_ttl
+                    .map(|ttl| ttl.to_string())
+                    .unwrap_or_else(|| "none".to_string()),
+                outcome.flushed_answer.trim(),
+                if outcome.soa_negative_ok {
+                    "kept the SOA and rejected the SOA-less one"
+                } else {
+                    "not classified as expected"
+                }
+            ),
+        );
+    }
+
+    for (_, id) in mock_ids {
+        let _ = r.curl_code("DELETE", &format!("/api/upstreams/{id}"), None);
+    }
+    for upstream in upstreams_before.as_array().into_iter().flatten() {
+        if let (Some(address), Some(port)) = (
+            upstream.get("address").and_then(Value::as_str),
+            upstream.get("port").and_then(Value::as_u64),
+        ) {
+            let _ = r.curl_code(
+                "POST",
+                "/api/upstreams",
+                Some(json!({"address": address, "port": port})),
+            );
+        }
+    }
+    for mock in &mocks {
+        mock.stop(r);
+    }
+    let _ = r.remote_root(&format!("rm -f {}", shell_quote(&remote_xtask)));
+}
+
+struct CacheProbeOutcome {
+    /// First answer for the probe name: an address means the SOA-less negative
+    /// from the fastest upstream did not win.
+    cold_answer: String,
+    /// Answer for the same question asked again, expected to repeat the cache.
+    cached_answer: String,
+    /// Answer for the same question after the flush, expected to be a new one
+    /// because the mock hands out a distinct address per query.
+    flushed_answer: String,
+    cached_ttl: Option<u32>,
+    soa_negative_ok: bool,
+    failure: Option<String>,
+}
+
+fn run_cache_probes(r: &mut Runner, cfg: &SmokeConfig, proxy: &str) -> CacheProbeOutcome {
+    let host = &cfg.ssh_host;
+    let positive = format!("mock-positive.{}.rustblocker.test", cfg.run_tag);
+    let nxdomain_with_soa = format!("mock-nx-soa.{}.rustblocker.test", cfg.run_tag);
+    let nxdomain_without_soa = format!("mock-nx-noso.{}.rustblocker.test", cfg.run_tag);
+    let mut outcome = CacheProbeOutcome {
+        cold_answer: String::new(),
+        cached_answer: String::new(),
+        flushed_answer: String::new(),
+        cached_ttl: None,
+        soa_negative_ok: false,
+        failure: None,
+    };
+    let fail = |outcome: &mut CacheProbeOutcome, detail: String| {
+        if outcome.failure.is_none() {
+            outcome.failure = Some(detail);
+        }
+    };
+
+    // 1. The dishonest upstream answers NXDOMAIN with no SOA immediately; the
+    //    honest one answers with an address after the delay. An address is the
+    //    only acceptable outcome, whichever one it is.
+    outcome.cold_answer = target_dns_a_until(host, &positive, &[]);
+    if outcome.cold_answer.trim().is_empty() {
+        let detail = format!(
+            "SOA-less negative from the fastest upstream was served instead of an address (proxy {proxy})"
+        );
+        fail(&mut outcome, detail);
+        return outcome;
+    }
+
+    // 2. Same question again: the mock hands out a distinct address per query, so
+    //    repeating the previous answer can only come from the cache.
+    outcome.cached_answer = target_dns_a(host, &positive);
+    if outcome.cached_answer.trim() != outcome.cold_answer.trim() {
+        let detail = format!(
+            "second identical query was not served from cache: {:?} after {:?}",
+            outcome.cached_answer, outcome.cold_answer
+        );
+        fail(&mut outcome, detail);
+    }
+
+    // 3. The cached reply must report a TTL that still has time left, and never
+    //    more than the upstream published.
+    match probe_until(host, &positive, |probe| match probe.min_answer_ttl {
+        Some(ttl) if ttl > 0 && ttl <= 300 => Ok(()),
+        other => Err(format!(
+            "cached answer reported ttl {other:?}, expected 1..=300"
+        )),
+    }) {
+        Ok(probe) => outcome.cached_ttl = probe.min_answer_ttl,
+        Err(reason) => fail(&mut outcome, reason),
+    }
+
+    // 4. Cache statistics have to show the hit the last query produced.
+    match r.curl_json("GET", "/api/dns/cache", None) {
+        Ok(stats) => {
+            let entries = stats.get("entries").and_then(Value::as_u64).unwrap_or(0);
+            let hits = stats.get("hits").and_then(Value::as_u64).unwrap_or(0);
+            if entries == 0 || hits == 0 {
+                fail(
+                    &mut outcome,
+                    format!("cache stats after a repeat query: entries={entries} hits={hits}"),
+                );
+            }
+        }
+        Err(error) => fail(&mut outcome, format!("read cache stats: {error}")),
+    }
+
+    // 5. Flushing must empty the cache, which the next query proves: the mock is
+    //    asked again and answers with its second address.
+    match r.curl_json("POST", "/api/dns/cache/flush", Some(json!({}))) {
+        Ok(flushed) => {
+            let count = flushed.get("flushed").and_then(Value::as_u64).unwrap_or(0);
+            let entries = flushed
+                .get("cache")
+                .and_then(|cache| cache.get("entries"))
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::MAX);
+            if count == 0 || entries != 0 {
+                fail(
+                    &mut outcome,
+                    format!("flush reported flushed={count} entries={entries}"),
+                );
+            }
+        }
+        Err(error) => fail(&mut outcome, format!("flush cache: {error}")),
+    }
+    outcome.flushed_answer = target_dns_a(host, &positive);
+    if outcome.flushed_answer.trim().is_empty()
+        || outcome.flushed_answer.trim() == outcome.cold_answer.trim()
+    {
+        let detail = format!(
+            "query after flush did not reach upstream again: {:?} after {:?}",
+            outcome.flushed_answer, outcome.cold_answer
+        );
+        fail(&mut outcome, detail);
+    }
+
+    // 6. A negative that names its zone is a real answer and must pass through,
+    //    whichever upstream answered first.
+    match probe_until(host, &nxdomain_with_soa, |probe| {
+        if probe.rcode == 3 && probe.has_soa {
+            Ok(())
+        } else {
+            Err(format!(
+                "negative with SOA was altered: rcode={} authorities={} has_soa={}",
+                probe.rcode, probe.authorities, probe.has_soa
+            ))
+        }
+    }) {
+        Ok(_) => {}
+        Err(reason) => fail(&mut outcome, reason),
+    }
+
+    // 7. The SOA-less negative is answered instantly by the dishonest upstream.
+    //    Reaching the honest upstream's SOA-carrying negative is the proof that
+    //    the first one was rejected rather than relayed.
+    match probe_until(host, &nxdomain_without_soa, |probe| {
+        if probe.rcode == 3 && probe.has_soa && probe.authorities >= 1 {
+            Ok(())
+        } else {
+            Err(format!(
+                "SOA-less negative was relayed instead of waiting for a usable answer: rcode={} authorities={} has_soa={}",
+                probe.rcode, probe.authorities, probe.has_soa
+            ))
+        }
+    }) {
+        Ok(_) => outcome.soa_negative_ok = true,
+        Err(reason) => fail(&mut outcome, reason),
+    }
+
+    outcome
+}
+
+/// Probe `domain` until `check` accepts the reply, so one lost packet is not
+/// read as a wrong answer. `check` returns the reason it did not accept, which
+/// becomes the failure detail when no attempt is accepted.
+fn probe_until<F>(host: &str, domain: &str, mut check: F) -> Result<DnsProbe, String>
+where
+    F: FnMut(&DnsProbe) -> Result<(), String>,
+{
+    let mut last = Err("no attempt was made".to_string());
+    for attempt in 0..4 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(200));
+        }
+        match target_dns_probe(host, domain, 1) {
+            Ok(probe) => match check(&probe) {
+                Ok(()) => return Ok(probe),
+                Err(reason) => last = Err(reason),
+            },
+            Err(error) => last = Err(format!("probe failed: {error}")),
+        }
+    }
+    last
+}
+
+/// Mock upstream running on the deployed host. Removed again when the proof is
+/// done so nothing is left behind between runs.
+struct MockUpstreamProcess {
+    pid_file: String,
+    log: String,
+}
+
+impl MockUpstreamProcess {
+    fn launch(
+        r: &Runner,
+        binary: &str,
+        role: &str,
+        port: u16,
+        tag: &str,
+        proxy: &str,
+        delay_ms: u64,
+    ) -> Result<Self, String> {
+        let log = format!("/tmp/rustblocker-mock-{role}-{tag}.log");
+        let pid_file = format!("/tmp/rustblocker-mock-{role}-{tag}.pid");
+        let command = format!(
+            "rm -f {log} {pid_file}; nohup {binary} mock-upstream --listen 127.0.0.1:{port} --role {role} --tag {tag} --proxy {proxy} --delay-ms {delay_ms} >{log} 2>&1 & echo $! >{pid_file}",
+            log = shell_quote(&log),
+            pid_file = shell_quote(&pid_file),
+            binary = shell_quote(binary),
+            tag = shell_quote(tag),
+            proxy = shell_quote(proxy),
+        );
+        r.remote_root(&command)
+            .map_err(|error| format!("launch {role} mock upstream: {error}"))?;
+        Ok(Self { pid_file, log })
+    }
+
+    fn stop(&self, r: &Runner) {
+        let _ = r.remote_root(&format!(
+            "if [ -f {pid_file} ]; then kill $(cat {pid_file}) 2>/dev/null || true; fi; rm -f {pid_file} {log}",
+            pid_file = shell_quote(&self.pid_file),
+            log = shell_quote(&self.log),
+        ));
     }
 }
 
@@ -2362,6 +2750,31 @@ fn curl_live_stats(base_url: &str, cookie_path: &Path) -> Result<String, String>
         .output()
         .map_err(|err| format!("start curl live SSE: {err}"))
         .map(|out| String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Query `domain` until the answer contains one of `candidates`, or until any
+/// answer arrives when `candidates` is empty. A first attempt can be lost to a
+/// mock that is still starting or a node that is still reloading, and that must
+/// not be read as a wrong answer.
+fn target_dns_a_until(host: &str, domain: &str, candidates: &[&str]) -> String {
+    let mut answer = String::new();
+    for attempt in 0..6 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(200));
+        }
+        answer = target_dns_a(host, domain);
+        let done = if candidates.is_empty() {
+            !answer.trim().is_empty()
+        } else {
+            candidates
+                .iter()
+                .any(|expected| has_line(&answer, expected))
+        };
+        if done {
+            break;
+        }
+    }
+    answer
 }
 
 fn target_dns_a_retry(host: &str, domain: &str, expected: &str) -> String {

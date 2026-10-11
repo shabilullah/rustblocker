@@ -52,6 +52,8 @@ pub struct DnsProbe {
     pub authority_soa_minimum: Option<u32>,
     pub has_rrsig: bool,
     pub has_opt: bool,
+    /// Smallest TTL across answer records, or `None` when there are none.
+    pub min_answer_ttl: Option<u32>,
     /// EDNS version advertised by the responder's OPT RR.
     pub edns_version: Option<u8>,
     /// Size of the reply that arrived on the wire.
@@ -624,7 +626,7 @@ impl Runner {
         write_json(path, value.borrow())
     }
 
-    fn detect_target(&mut self) -> Result<String, String> {
+    pub(crate) fn detect_target(&mut self) -> Result<String, String> {
         let arch = self.ssh_output("uname -m").unwrap_or_default();
         let target = match arch.trim() {
             "x86_64" | "amd64" => self.env_or("DEPLOY_TARGET", "x86_64-unknown-linux-musl"),
@@ -1640,7 +1642,7 @@ fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     fs::write(path, bytes).map_err(|err| format!("write {}: {err}", path.display()))
 }
 
-fn binary_path(target: &str) -> PathBuf {
+pub(crate) fn binary_path(target: &str) -> PathBuf {
     PathBuf::from("target")
         .join(target)
         .join("release")
@@ -1941,6 +1943,7 @@ fn parse_dns_probe_response(buf: &[u8]) -> Result<DnsProbe, String> {
     let mut has_opt = false;
     let mut edns_version = None;
     let mut edns_ext_rcode = None;
+    let mut min_answer_ttl: Option<u32> = None;
     for index in 0..(ancount as usize + nscount as usize + arcount as usize) {
         let owner_is_root = buf.get(offset) == Some(&0);
         skip_dns_name(buf, &mut offset)?;
@@ -1961,6 +1964,9 @@ fn parse_dns_probe_response(buf: &[u8]) -> Result<DnsProbe, String> {
             .filter(|value| *value <= buf.len())
             .ok_or_else(|| "truncated dns rdata".to_string())?;
         has_soa |= rr_type == 6;
+        if index < ancount as usize {
+            min_answer_ttl = Some(min_answer_ttl.map_or(ttl, |current| current.min(ttl)));
+        }
         let in_authority = index >= ancount as usize && index < ancount as usize + nscount as usize;
         if in_authority && rr_type == 6 {
             let mut soa_offset = offset;
@@ -2020,6 +2026,7 @@ fn parse_dns_probe_response(buf: &[u8]) -> Result<DnsProbe, String> {
         authority_soa_minimum,
         has_rrsig,
         has_opt,
+        min_answer_ttl,
         edns_version,
         reply_len: buf.len(),
         ede,

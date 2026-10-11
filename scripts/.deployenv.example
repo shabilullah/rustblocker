@@ -40,6 +40,18 @@ BIG_PROBE_DOMAIN=google.com
 # Number of background DNS probes used while API hot-reload changes are applied.
 HOT_RELOAD_DNS_REQUESTS=60
 
+# Response cache and negative-answer guard proof. It starts two mock upstreams
+# on the deployed host over loopback: one answers the probe names with a
+# negative carrying no zone SOA and no delay, the other answers them correctly
+# after MOCK_DNS_CACHE_DELAY_MS. The proof fails if the SOA-less negative is
+# served, if a repeated question reaches upstream again instead of the cache, if
+# the flush leaves entries behind, or if a negative that names its zone is
+# altered. Set MOCK_DNS_CACHE_PROOF=false to skip it.
+MOCK_DNS_CACHE_PROOF=true
+MOCK_DNS_CACHE_BAD_PORT=55453
+MOCK_DNS_CACHE_GOOD_PORT=55454
+MOCK_DNS_CACHE_DELAY_MS=40
+
 # Repeated import pressure used to catch source-refresh/import regressions.
 MEMORY_IMPORT_LOOPS=3
 MEMORY_IMPORT_DOMAINS=100
