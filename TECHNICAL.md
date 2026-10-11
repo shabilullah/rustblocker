@@ -123,11 +123,13 @@ Default tabs:
 - **Blocklist**: blocked domains
 - **Allowlist**: allowed domains
 - **Rewrites**: local DNS rewrites
-- **Settings**: listen address, ports, sinkhole IPs, timeouts, ACL, sync, password
+- **Settings**: listen address, ports, sinkhole IPs, timeouts, ACL, DNS cache (counters and flush), sync, password
 - **HTTPS**: ACME settings, certificate status, renewal state
 - **Activity Log**: real-time progress stream
 
 Changes to blocklist, allowlist, rewrites, sinkhole IPs, upstream timeout, stats retention, and ACL apply live. Listen address, listen port, and log level require restart.
+
+The cache lives in memory only: it is empty after a restart and it is emptied again whenever the upstream list changes, because changing upstreams is how a wrong answer gets corrected.
 
 ## REST API
 

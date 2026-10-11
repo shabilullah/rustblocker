@@ -281,6 +281,33 @@
             </div>
 
             <div class="bg-gray-800 rounded-lg p-6 border border-gray-700 mt-6">
+                <h2 class="text-lg font-semibold mb-1">DNS Cache</h2>
+                <p class="text-sm text-gray-400 mb-4">Forwarded answers are cached for the TTL the upstream returned. Flush to make the next query for every name ask upstream again &mdash; use it when a zone was just corrected upstream and clients still see the old answer.</p>
+                <div id="cache-stats" class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4 text-sm">
+                    <div class="bg-gray-700 rounded px-3 py-2">
+                        <div class="text-xs text-gray-400">Entries</div>
+                        <div id="cache-entries" class="text-gray-100 font-medium">-</div>
+                    </div>
+                    <div class="bg-gray-700 rounded px-3 py-2">
+                        <div class="text-xs text-gray-400">Hits</div>
+                        <div id="cache-hits" class="text-gray-100 font-medium">-</div>
+                    </div>
+                    <div class="bg-gray-700 rounded px-3 py-2">
+                        <div class="text-xs text-gray-400">Misses</div>
+                        <div id="cache-misses" class="text-gray-100 font-medium">-</div>
+                    </div>
+                    <div class="bg-gray-700 rounded px-3 py-2">
+                        <div class="text-xs text-gray-400">Hit Ratio</div>
+                        <div id="cache-hit-ratio" class="text-gray-100 font-medium">-</div>
+                    </div>
+                </div>
+                <div class="flex items-center gap-3">
+                    <button id="flush-cache-btn" class="bg-amber-600 hover:bg-amber-700 px-6 py-2 rounded text-sm font-medium">Flush DNS Cache</button>
+                    <span id="cache-status" class="text-sm text-gray-400"></span>
+                </div>
+            </div>
+
+            <div class="bg-gray-800 rounded-lg p-6 border border-gray-700 mt-6">
                 <h2 class="text-lg font-semibold mb-4">Update</h2>
                 <div class="flex items-center gap-4">
                     <span id="update-status" class="text-sm text-gray-400">Checking...</span>

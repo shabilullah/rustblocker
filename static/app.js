@@ -78,7 +78,7 @@
             case 'blocklist': return loadDomainList('blocklist');
             case 'allowlist': return loadDomainList('allowlist');
             case 'rewrites': return loadRewrites();
-            case 'settings': loadSettings(); loadSyncConfig(); renderUpdateIdle(); return;
+            case 'settings': loadSettings(); loadSyncConfig(); renderUpdateIdle(); loadCacheStats(); return;
             case 'https': return loadHTTPSTab();
             case 'stats': return loadStats();
         }
@@ -1054,6 +1054,58 @@
         }
     }
 
+    // --- DNS cache ---
+
+    function renderCacheStats(cache) {
+        if (!cache) return;
+        const set = (id, value) => {
+            const el = document.getElementById(id);
+            if (el) el.textContent = value;
+        };
+        set('cache-entries', cache.entries);
+        set('cache-hits', cache.hits);
+        set('cache-misses', cache.misses);
+        set('cache-hit-ratio', cache.hit_ratio_pct + '%');
+    }
+
+    async function loadCacheStats() {
+        try {
+            renderCacheStats(await fetchJson(API + '/dns/cache', 'DNS cache API'));
+        } catch (e) {
+            const status = document.getElementById('cache-status');
+            if (status) {
+                status.textContent = 'Could not read cache stats.';
+                status.className = 'text-sm text-red-400';
+            }
+        }
+    }
+
+    async function flushCache() {
+        const btn = document.getElementById('flush-cache-btn');
+        const status = document.getElementById('cache-status');
+        btn.disabled = true;
+        btn.textContent = 'Flushing...';
+        status.textContent = '';
+        try {
+            const resp = await fetch(API + '/dns/cache/flush', {method: 'POST'});
+            const data = await responseJson(resp, 'Flush DNS cache API', {allowError: true, fallbackOnError: true});
+            if (resp.ok) {
+                renderCacheStats(data.cache);
+                status.textContent = `Flushed ${data.flushed} cached ${data.flushed === 1 ? 'answer' : 'answers'}. The next query for each name asks upstream again.`;
+                status.className = 'text-sm text-emerald-400';
+            } else {
+                status.textContent = 'Flush failed' + (data.error ? `: ${data.error}` : ` (HTTP ${resp.status})`);
+                status.className = 'text-sm text-red-400';
+            }
+        } catch (e) {
+            status.textContent = 'Flush failed: ' + e.message;
+            status.className = 'text-sm text-red-400';
+        } finally {
+            btn.disabled = false;
+            btn.textContent = 'Flush DNS Cache';
+        }
+    }
+
     // --- Sync config ---
 
     async function loadSyncConfig() {
@@ -1732,6 +1784,7 @@ function attachListeners() {
         });
     });
     document.getElementById('update-apply-btn')?.addEventListener('click', applyUpdate);
+    document.getElementById('flush-cache-btn')?.addEventListener('click', flushCache);
     document.getElementById('change-password-btn')?.addEventListener('click', changePassword);
     document.getElementById('live-btn')?.addEventListener('click', toggleLive);
     document.getElementById('clear-stats-btn')?.addEventListener('click', clearStats);
