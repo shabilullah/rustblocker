@@ -1321,10 +1321,19 @@ pub fn sync_manifest(pool: &DbPool) -> Result<std::collections::HashMap<String, 
     let conn = pool.get()?;
     let mut map = std::collections::HashMap::new();
 
-    // settings — sorted key=value pairs, excluding auth secrets
+    // settings — sorted key=value pairs, excluding auth secrets and node-local settings
     {
-        let mut stmt = conn
-            .prepare("SELECT key, value FROM settings WHERE key != 'admin_password_hash' AND key != 'session_secret' ORDER BY key")?;
+        let mut stmt = conn.prepare(
+            "SELECT key, value FROM settings
+             WHERE key NOT IN (
+                 'admin_password_hash', 'session_secret', 'sync_password',
+                 'sync_master', 'sync_enabled', 'sync_interval_secs',
+                 'listen_address', 'listen_port', 'allowed_networks',
+                 'domain', 'acme_email', 'acme_error', 'acme_directory_url',
+                 'acme_account_credentials', 'cloudflare_api_token', 'wildcard_cert'
+             )
+             ORDER BY key",
+        )?;
         let pairs: Vec<String> = stmt
             .query_map([], |row| {
                 let k: String = row.get(0)?;

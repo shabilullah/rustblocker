@@ -633,6 +633,12 @@ async fn run_server(cli: Cli) -> Result<()> {
                 allowlist.clone(),
                 rewrites.clone(),
                 forwarder.clone(),
+                sync::SyncRuntimeTargets {
+                    sinkhole_ipv4: sinkhole_ipv4.clone(),
+                    sinkhole_ipv6: sinkhole_ipv6.clone(),
+                    block_response_mode: block_response_mode.clone(),
+                    query_log: query_log.clone(),
+                },
                 sync_state.clone(),
             );
             info!(

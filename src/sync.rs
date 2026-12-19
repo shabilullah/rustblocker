@@ -8,13 +8,16 @@
 //! `GET /api/sync/snapshot/<category>` and applies it locally.
 
 use std::collections::HashMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::config::{RewriteRule, UpstreamConfig};
 use crate::db::{self, DbPool};
 use crate::forwarder::{ForwardStrategy, ParallelForwarder};
+use crate::handler::{BlockResponseMode, SharedBlockResponseMode};
 use crate::lists::{AllowlistStore, BlocklistStore, DomainStore, RewriteMap};
+use crate::stats::QueryLog;
 use parking_lot::RwLock;
 use serde::Deserialize;
 use std::result::Result;
@@ -58,7 +61,17 @@ impl Default for SyncState {
 
 pub type SharedSyncState = Arc<parking_lot::Mutex<SyncState>>;
 
+/// Shared runtime settings refs hot-reloaded when master settings sync down.
+#[derive(Clone)]
+pub struct SyncRuntimeTargets {
+    pub sinkhole_ipv4: Arc<RwLock<Ipv4Addr>>,
+    pub sinkhole_ipv6: Arc<RwLock<Ipv6Addr>>,
+    pub block_response_mode: SharedBlockResponseMode,
+    pub query_log: Arc<QueryLog>,
+}
+
 /// Spawn the slave polling loop.  Runs forever; cancel by aborting the task.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     config: SyncConfig,
     pool: DbPool,
@@ -66,11 +79,12 @@ pub fn spawn(
     allowlist: AllowlistStore,
     rewrites: Arc<RwLock<RewriteMap>>,
     forwarder: Arc<RwLock<ParallelForwarder>>,
+    targets: SyncRuntimeTargets,
     state: SharedSyncState,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if let Err(e) = run(
-            config, pool, blocklist, allowlist, rewrites, forwarder, state,
+            config, pool, blocklist, allowlist, rewrites, forwarder, targets, state,
         )
         .await
         {
@@ -79,6 +93,7 @@ pub fn spawn(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     config: SyncConfig,
     pool: DbPool,
@@ -86,6 +101,7 @@ async fn run(
     allowlist: AllowlistStore,
     rewrites: Arc<RwLock<RewriteMap>>,
     forwarder: Arc<RwLock<ParallelForwarder>>,
+    targets: SyncRuntimeTargets,
     state: SharedSyncState,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
     let client = reqwest::Client::builder()
@@ -94,6 +110,7 @@ async fn run(
         .build()
         .map_err(|e| anyhow::anyhow!("failed to build sync HTTP client: {e}"))?;
     let base = config.master_url.trim_end_matches('/');
+    let poll_interval = config.interval.max(Duration::from_secs(1));
     let mut known_hashes: HashMap<String, String> = HashMap::new();
 
     info!("Sync slave started, master: {}", base);
@@ -112,19 +129,19 @@ async fn run(
         if !login(&client, base, &config.password).await {
             warn!(
                 "Sync: login to master failed, retrying in {:?}",
-                config.interval
+                poll_interval
             );
             {
                 let mut s = state.lock();
                 s.status = "error".into();
                 s.error = Some("Login to master failed".into());
             }
-            tokio::time::sleep(config.interval).await;
+            tokio::time::sleep(poll_interval).await;
             continue;
         }
 
         // --- Poll loop: manifest → diff → fetch changed categories ---
-        let mut interval = tokio::time::interval(config.interval);
+        let mut interval = tokio::time::interval(poll_interval);
         interval.tick().await; // discard immediate first tick
 
         loop {
@@ -155,12 +172,17 @@ async fn run(
                 info!("Sync: category '{}' changed, fetching snapshot", category);
                 match fetch_snapshot(&client, base, category).await {
                     Some(data) => {
-                        apply_snapshot(
+                        if apply_snapshot(
                             category, &data, &pool, &blocklist, &allowlist, &rewrites, &forwarder,
+                            &targets,
                         )
-                        .await;
-                        known_hashes.insert(category.clone(), hash.clone());
-                        info!("Sync: applied '{}'", category);
+                        .await
+                        {
+                            known_hashes.insert(category.clone(), hash.clone());
+                            info!("Sync: applied '{}'", category);
+                        } else {
+                            warn!("Sync: failed to apply '{}'; will retry next poll", category);
+                        }
                     }
                     None => {
                         warn!("Sync: failed to fetch snapshot for '{}'", category);
@@ -241,6 +263,7 @@ async fn fetch_snapshot(
         .ok()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_snapshot(
     category: &str,
     data: &serde_json::Value,
@@ -249,7 +272,8 @@ async fn apply_snapshot(
     allowlist: &AllowlistStore,
     rewrites: &Arc<RwLock<RewriteMap>>,
     forwarder: &Arc<RwLock<ParallelForwarder>>,
-) {
+    targets: &SyncRuntimeTargets,
+) -> bool {
     let category = category.to_string();
     let data = data.clone();
     let pool = pool.clone();
@@ -257,6 +281,7 @@ async fn apply_snapshot(
     let allowlist = allowlist.clone();
     let rewrites = rewrites.clone();
     let forwarder = forwarder.clone();
+    let targets = targets.clone();
     let _mutation_guard = if matches!(category.as_str(), "blocklist" | "allowlist") {
         Some(db::lock_source_mutation().await)
     } else {
@@ -264,20 +289,25 @@ async fn apply_snapshot(
     };
 
     let category_for_log = category.clone();
-    if let Err(e) = tokio::task::spawn_blocking(move || {
+    match tokio::task::spawn_blocking(move || {
         apply_snapshot_blocking(
-            &category, &data, &pool, &blocklist, &allowlist, &rewrites, &forwarder,
-        );
+            &category, &data, &pool, &blocklist, &allowlist, &rewrites, &forwarder, &targets,
+        )
     })
     .await
     {
-        warn!(
-            "Sync: apply snapshot task failed for '{}': {}",
-            category_for_log, e
-        );
+        Ok(applied) => applied,
+        Err(e) => {
+            warn!(
+                "Sync: apply snapshot task failed for '{}': {}",
+                category_for_log, e
+            );
+            false
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_snapshot_blocking(
     category: &str,
     data: &serde_json::Value,
@@ -286,15 +316,19 @@ fn apply_snapshot_blocking(
     allowlist: &AllowlistStore,
     rewrites: &Arc<RwLock<RewriteMap>>,
     forwarder: &Arc<RwLock<ParallelForwarder>>,
-) {
+    targets: &SyncRuntimeTargets,
+) -> bool {
     match category {
-        "settings" => apply_settings(data, pool, forwarder),
+        "settings" => apply_settings(data, pool, forwarder, targets),
         "upstreams" => apply_upstreams(data, pool, forwarder),
         "rewrites" => apply_rewrites(data, pool, rewrites),
         "sources" => apply_sources(data, pool),
         "blocklist" => apply_blocklist(data, pool, &blocklist.0),
         "allowlist" => apply_allowlist(data, pool, &allowlist.0),
-        other => warn!("Sync: unknown category '{}'", other),
+        other => {
+            warn!("Sync: unknown category '{}'", other);
+            false
+        }
     }
 }
 
@@ -302,12 +336,13 @@ fn apply_settings(
     data: &serde_json::Value,
     pool: &DbPool,
     forwarder: &Arc<RwLock<ParallelForwarder>>,
-) {
+    targets: &SyncRuntimeTargets,
+) -> bool {
     let obj = match data.as_object() {
         Some(o) => o,
         None => {
             warn!("Sync: settings payload is not an object");
-            return;
+            return false;
         }
     };
     // Never overwrite keys that are slave-local: network binding, ACL (could
@@ -323,6 +358,7 @@ fn apply_settings(
         "acme_email",
         "acme_error",
         "acme_directory_url",
+        "acme_account_credentials",
         "cloudflare_api_token",
         "wildcard_cert",
         "sync_password",
@@ -330,18 +366,64 @@ fn apply_settings(
         "sync_enabled",
         "sync_interval_secs",
     ];
+    let mut forwarder_changed = false;
+    let mut ok = true;
     for (key, val) in obj {
         if SKIP.contains(&key.as_str()) {
             continue;
         }
-        if let Some(v) = val.as_str()
-            && let Err(e) = db::set_setting(pool, key, v)
-        {
+        let Some(v) = val.as_str() else {
+            continue;
+        };
+        let previous = db::get_setting(pool, key);
+        if let Err(e) = db::set_setting(pool, key, v) {
             tracing::warn!("db set_setting failed: {e}");
+            ok = false;
+            continue;
+        }
+        match key.as_str() {
+            "upstream_timeout_secs" | "forward_strategy" | "adaptive_hedge_delay_ms" => {
+                if previous.as_deref() != Some(v) {
+                    forwarder_changed = true;
+                }
+            }
+            "sinkhole_ipv4" => {
+                if let Ok(ip) = v.parse::<Ipv4Addr>() {
+                    *targets.sinkhole_ipv4.write() = ip;
+                }
+            }
+            "sinkhole_ipv6" => {
+                if let Ok(ip) = v.parse::<Ipv6Addr>() {
+                    *targets.sinkhole_ipv6.write() = ip;
+                }
+            }
+            "block_response_mode" => {
+                if let Ok(mode) = v.parse::<BlockResponseMode>() {
+                    *targets.block_response_mode.write() = mode;
+                }
+            }
+            "stats_retention_days" => {
+                if let Ok(days) = v.parse::<u64>() {
+                    targets.query_log.set_retention(days);
+                }
+            }
+            _ => {}
         }
     }
 
-    reload_forwarder_from_db(pool, forwarder, "settings apply");
+    if forwarder_changed {
+        let timeout_secs: u64 = db::get_setting(pool, "upstream_timeout_secs")
+            .and_then(|s| s.parse().ok())
+            .filter(|&s| s >= 1)
+            .unwrap_or(5);
+        let strategy = forward_strategy_from_db(pool);
+        let hedge_delay_ms = hedge_delay_from_db(pool);
+        let mut fw = forwarder.write();
+        fw.set_timeout(timeout_secs);
+        fw.set_strategy(strategy);
+        fw.set_hedge_delay_ms(hedge_delay_ms);
+    }
+    ok
 }
 
 fn forward_strategy_from_db(pool: &DbPool) -> ForwardStrategy {
@@ -356,38 +438,11 @@ fn hedge_delay_from_db(pool: &DbPool) -> u64 {
         .unwrap_or(crate::forwarder::DEFAULT_HEDGE_DELAY_MS)
 }
 
-fn reload_forwarder_from_db(
-    pool: &DbPool,
-    forwarder: &Arc<RwLock<ParallelForwarder>>,
-    reason: &str,
-) {
-    let timeout_secs: u64 = db::get_setting(pool, "upstream_timeout_secs")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(5);
-    let strategy = forward_strategy_from_db(pool);
-    let hedge_delay_ms = hedge_delay_from_db(pool);
-    let configs: Vec<UpstreamConfig> = db::get_upstreams(pool)
-        .unwrap_or_default()
-        .iter()
-        .map(|u| UpstreamConfig {
-            address: u.address.clone(),
-            port: Some(u.port),
-        })
-        .collect();
-
-    if let Err(e) = forwarder
-        .write()
-        .reload(&configs, timeout_secs, strategy, hedge_delay_ms)
-    {
-        warn!("Sync: forwarder reload failed after {}: {}", reason, e);
-    }
-}
-
 fn apply_upstreams(
     data: &serde_json::Value,
     pool: &DbPool,
     forwarder: &Arc<RwLock<ParallelForwarder>>,
-) {
+) -> bool {
     #[derive(Deserialize)]
     struct UpstreamItem {
         address: String,
@@ -398,12 +453,15 @@ fn apply_upstreams(
         Ok(v) => v,
         Err(e) => {
             warn!("Sync: upstreams parse error: {}", e);
-            return;
+            return false;
         }
     };
-    if items.iter().any(|item| item.port == 0) {
-        warn!("Sync: upstream port must be between 1 and 65535");
-        return;
+    if items
+        .iter()
+        .any(|item| item.port == 0 || item.address.parse::<std::net::IpAddr>().is_err())
+    {
+        warn!("Sync: invalid upstream address or port");
+        return false;
     }
 
     // Replace all upstreams atomically.
@@ -411,7 +469,7 @@ fn apply_upstreams(
         Ok(c) => c,
         Err(e) => {
             warn!("Sync: failed to get DB connection for upstreams: {e}");
-            return;
+            return false;
         }
     };
     let result: rusqlite::Result<()> = (|| {
@@ -428,13 +486,14 @@ fn apply_upstreams(
 
     if let Err(e) = result {
         warn!("Sync: DB error applying upstreams: {}", e);
-        return;
+        return false;
     }
     drop(conn);
 
     // Hot-reload forwarder only after the transaction committed.
     let timeout_secs: u64 = db::get_setting(pool, "upstream_timeout_secs")
         .and_then(|s| s.parse().ok())
+        .filter(|&s| s >= 1)
         .unwrap_or(5);
     let configs: Vec<UpstreamConfig> = items
         .iter()
@@ -450,10 +509,16 @@ fn apply_upstreams(
         .reload(&configs, timeout_secs, strategy, hedge_delay_ms)
     {
         warn!("Sync: forwarder reload failed: {}", e);
+        return false;
     }
+    true
 }
 
-fn apply_rewrites(data: &serde_json::Value, pool: &DbPool, rewrites: &Arc<RwLock<RewriteMap>>) {
+fn apply_rewrites(
+    data: &serde_json::Value,
+    pool: &DbPool,
+    rewrites: &Arc<RwLock<RewriteMap>>,
+) -> bool {
     #[derive(Deserialize)]
     struct RewriteItem {
         domain: String,
@@ -465,7 +530,7 @@ fn apply_rewrites(data: &serde_json::Value, pool: &DbPool, rewrites: &Arc<RwLock
         Ok(v) => v,
         Err(e) => {
             warn!("Sync: rewrites parse error: {}", e);
-            return;
+            return false;
         }
     };
 
@@ -474,7 +539,7 @@ fn apply_rewrites(data: &serde_json::Value, pool: &DbPool, rewrites: &Arc<RwLock
         Ok(c) => c,
         Err(e) => {
             warn!("Sync: failed to get DB connection for rewrites: {e}");
-            return;
+            return false;
         }
     };
     let result: rusqlite::Result<()> = (|| {
@@ -492,7 +557,7 @@ fn apply_rewrites(data: &serde_json::Value, pool: &DbPool, rewrites: &Arc<RwLock
 
     if let Err(e) = result {
         warn!("Sync: DB error applying rewrites: {}", e);
-        return;
+        return false;
     }
     drop(conn);
 
@@ -506,21 +571,28 @@ fn apply_rewrites(data: &serde_json::Value, pool: &DbPool, rewrites: &Arc<RwLock
             ipv6: item.ipv6.clone(),
         });
     }
+    true
 }
 
-fn apply_sources(data: &serde_json::Value, pool: &DbPool) {
+fn apply_sources(data: &serde_json::Value, pool: &DbPool) -> bool {
     #[derive(Deserialize)]
     struct SourceItem {
         url: String,
         list_type: String,
+        #[serde(default = "default_true")]
+        enabled: bool,
         update_interval_hours: i64,
+    }
+
+    fn default_true() -> bool {
+        true
     }
 
     let items: Vec<SourceItem> = match serde_json::from_value(data.clone()) {
         Ok(v) => v,
         Err(e) => {
             warn!("Sync: sources parse error: {}", e);
-            return;
+            return false;
         }
     };
 
@@ -528,21 +600,44 @@ fn apply_sources(data: &serde_json::Value, pool: &DbPool) {
         Ok(c) => c,
         Err(e) => {
             warn!("Sync: failed to get DB connection for sources: {e}");
-            return;
+            return false;
         }
     };
+    // Upsert by URL and remove only deleted URLs so existing source IDs
+    // (and their source_domains provenance rows) stay intact.
     let result: rusqlite::Result<()> = (|| {
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM sources", [])?;
+        let existing: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare("SELECT id, url FROM sources")?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let incoming_urls: std::collections::HashSet<&str> =
+            items.iter().map(|item| item.url.as_str()).collect();
+        for (id, url) in existing {
+            if !incoming_urls.contains(url.as_str()) {
+                tx.execute(
+                    "DELETE FROM source_domains WHERE source_id = ?1",
+                    rusqlite::params![id],
+                )?;
+                tx.execute("DELETE FROM sources WHERE id = ?1", rusqlite::params![id])?;
+            }
+        }
         {
-            let mut stmt = tx.prepare(
-                "INSERT INTO sources (url, list_type, update_interval_hours) VALUES (?1, ?2, ?3)",
+            let mut upsert = tx.prepare(
+                "INSERT INTO sources (url, list_type, enabled, update_interval_hours)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(url) DO UPDATE SET
+                     list_type = excluded.list_type,
+                     enabled = excluded.enabled,
+                     update_interval_hours = excluded.update_interval_hours",
             )?;
             for item in &items {
-                stmt.execute(rusqlite::params![
+                upsert.execute(rusqlite::params![
                     item.url,
                     item.list_type,
-                    item.update_interval_hours
+                    i64::from(item.enabled),
+                    item.update_interval_hours.max(1)
                 ])?;
             }
         }
@@ -552,15 +647,25 @@ fn apply_sources(data: &serde_json::Value, pool: &DbPool) {
 
     if let Err(e) = result {
         warn!("Sync: DB error applying sources: {}", e);
+        return false;
     }
+    true
 }
 
-fn apply_blocklist(data: &serde_json::Value, pool: &DbPool, store: &Arc<RwLock<DomainStore>>) {
-    apply_domains_inner(data, pool, "blocklist_domains", store);
+fn apply_blocklist(
+    data: &serde_json::Value,
+    pool: &DbPool,
+    store: &Arc<RwLock<DomainStore>>,
+) -> bool {
+    apply_domains_inner(data, pool, "blocklist_domains", store)
 }
 
-fn apply_allowlist(data: &serde_json::Value, pool: &DbPool, store: &Arc<RwLock<DomainStore>>) {
-    apply_domains_inner(data, pool, "allowlist_domains", store);
+fn apply_allowlist(
+    data: &serde_json::Value,
+    pool: &DbPool,
+    store: &Arc<RwLock<DomainStore>>,
+) -> bool {
+    apply_domains_inner(data, pool, "allowlist_domains", store)
 }
 
 fn apply_domains_inner(
@@ -568,12 +673,12 @@ fn apply_domains_inner(
     pool: &DbPool,
     table: &'static str,
     store: &Arc<RwLock<DomainStore>>,
-) {
+) -> bool {
     let domains: Vec<String> = match serde_json::from_value(data.clone()) {
         Ok(v) => v,
         Err(e) => {
             warn!("Sync: domains parse error for {}: {}", table, e);
-            return;
+            return false;
         }
     };
 
@@ -583,7 +688,7 @@ fn apply_domains_inner(
         Ok(c) => c,
         Err(e) => {
             warn!("Sync: failed to get DB connection for domains: {e}");
-            return;
+            return false;
         }
     };
     let result: rusqlite::Result<()> = (|| {
@@ -611,7 +716,7 @@ fn apply_domains_inner(
                     "Sync: apply_domains_inner called with unexpected table '{}'",
                     other
                 );
-                return Ok(());
+                return Err(rusqlite::Error::InvalidParameterName(other.to_string()));
             }
         }
         tx.commit()
@@ -619,7 +724,7 @@ fn apply_domains_inner(
 
     if let Err(e) = result {
         warn!("Sync: DB error applying {}: {}", table, e);
-        return;
+        return false;
     }
     drop(conn);
 
@@ -631,4 +736,87 @@ fn apply_domains_inner(
         fresh.insert(domain);
     }
     store.write().replace_with(fresh);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_sources_preserves_existing_ids_and_enabled_flag() {
+        let db_path = std::env::temp_dir().join(format!(
+            "rb-sync-sources-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool = db::create_pool(&db_path).unwrap();
+        let kept_id = db::add_source(&pool, "https://keep.example/list", "blocklist", 24).unwrap();
+        let dropped_id =
+            db::add_source(&pool, "https://drop.example/list", "blocklist", 24).unwrap();
+        pool.get()
+            .unwrap()
+            .execute(
+                "INSERT INTO source_domains (source_id, domain) VALUES (?1, 'kept.example')",
+                rusqlite::params![kept_id],
+            )
+            .unwrap();
+        pool.get()
+            .unwrap()
+            .execute(
+                "INSERT INTO source_domains (source_id, domain) VALUES (?1, 'dropped.example')",
+                rusqlite::params![dropped_id],
+            )
+            .unwrap();
+
+        let payload = serde_json::json!([
+            {"url": "https://keep.example/list", "list_type": "blocklist", "enabled": false, "update_interval_hours": 12},
+            {"url": "https://new.example/list", "list_type": "allowlist", "enabled": true, "update_interval_hours": 6}
+        ]);
+        assert!(apply_sources(&payload, &pool));
+
+        let sources = db::get_sources(&pool).unwrap();
+        assert_eq!(sources.len(), 2);
+        let kept = sources
+            .iter()
+            .find(|s| s.url == "https://keep.example/list")
+            .unwrap();
+        assert_eq!(kept.id, kept_id);
+        assert!(!kept.enabled);
+        assert_eq!(kept.update_interval_hours, 12);
+        let owned: i64 = pool
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM source_domains WHERE source_id = ?1",
+                rusqlite::params![kept_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owned, 1);
+
+        drop(pool);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn apply_upstreams_returns_false_on_invalid_payload() {
+        let db_path = std::env::temp_dir().join(format!(
+            "rb-sync-upstreams-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool = db::create_pool(&db_path).unwrap();
+        let forwarder = Arc::new(RwLock::new(ParallelForwarder::new(&[], 5).unwrap()));
+        let bad = serde_json::json!([{"address": "not-an-ip", "port": 53}]);
+        assert!(!apply_upstreams(&bad, &pool, &forwarder));
+        drop(pool);
+        let _ = std::fs::remove_file(db_path);
+    }
 }
