@@ -59,16 +59,24 @@ pub struct CacheKey {
     record_type: u16,
     class: u16,
     dnssec_ok: bool,
+    checking_disabled: bool,
 }
 
 impl CacheKey {
     /// `name` must already be normalized (lowercase, no trailing dot).
-    pub fn new(name: &str, record_type: RecordType, class: u16, dnssec_ok: bool) -> Self {
+    pub fn new(
+        name: &str,
+        record_type: RecordType,
+        class: u16,
+        dnssec_ok: bool,
+        checking_disabled: bool,
+    ) -> Self {
         Self {
             name: name.to_string(),
             record_type: u16::from(record_type),
             class,
             dnssec_ok,
+            checking_disabled,
         }
     }
 
@@ -182,6 +190,12 @@ impl ResponseCache {
         };
         let shard = &self.shards[shard_index(&key)];
         let mut shard = shard.lock();
+        let now = Instant::now();
+        if shard.entries.len() >= self.entries_per_shard && !shard.entries.contains_key(&key) {
+            shard
+                .entries
+                .retain(|_, entry| now.saturating_duration_since(entry.inserted) < entry.ttl);
+        }
         if shard.entries.len() >= self.entries_per_shard
             && !shard.entries.contains_key(&key)
             && let Some(oldest) = shard
@@ -195,7 +209,7 @@ impl ResponseCache {
         }
         let entry = CacheEntry {
             message: message.clone(),
-            inserted: Instant::now(),
+            inserted: now,
             ttl,
             last_used: self.tick(),
         };
@@ -272,6 +286,9 @@ pub fn cache_ttl(message: &Message) -> Option<Duration> {
                 .filter(|record| record.record_type() != RecordType::OPT)
                 .map(|record| record.ttl)
                 .min()?;
+            if ttl == 0 {
+                return None;
+            }
             Some(Duration::from_secs(u64::from(
                 ttl.min(MAX_POSITIVE_TTL_SECS),
             )))
@@ -281,6 +298,9 @@ pub fn cache_ttl(message: &Message) -> Option<Duration> {
         ResponseCode::NoError | ResponseCode::NXDomain => {
             let soa = negative_soa(message)?;
             let ttl = soa.ttl.min(soa_minimum(soa).unwrap_or(u32::MAX));
+            if ttl == 0 {
+                return None;
+            }
             Some(Duration::from_secs(u64::from(
                 ttl.min(MAX_NEGATIVE_TTL_SECS),
             )))
@@ -480,9 +500,17 @@ mod tests {
     }
 
     #[test]
+    fn zero_ttl_responses_are_not_cacheable() {
+        assert_eq!(cache_ttl(&a_response(0)), None);
+        let mut negative = response(ResponseCode::NXDomain);
+        negative.authorities.push(soa(300, 0));
+        assert_eq!(cache_ttl(&negative), None);
+    }
+
+    #[test]
     fn stored_answers_are_replayed_with_reduced_ttls() {
         let cache = ResponseCache::default();
-        let key = CacheKey::new("example.com", RecordType::A, 1, false);
+        let key = CacheKey::new("example.com", RecordType::A, 1, false, false);
         assert!(cache.insert(key.clone(), &a_response(300)));
 
         let hit = cache.get(&key).expect("cache hit");
@@ -520,7 +548,7 @@ mod tests {
     #[test]
     fn uncacheable_responses_are_not_stored() {
         let cache = ResponseCache::default();
-        let key = CacheKey::new("example.com", RecordType::A, 1, false);
+        let key = CacheKey::new("example.com", RecordType::A, 1, false, false);
         assert!(!cache.insert(key.clone(), &response(ResponseCode::NXDomain)));
         assert!(cache.get(&key).is_none());
         assert_eq!(cache.stats().entries, 0);
@@ -531,8 +559,8 @@ mod tests {
     #[test]
     fn keys_are_per_question_and_flush_empties_the_store() {
         let cache = ResponseCache::default();
-        let a = CacheKey::new("example.com", RecordType::A, 1, false);
-        let aaaa = CacheKey::new("example.com", RecordType::AAAA, 1, false);
+        let a = CacheKey::new("example.com", RecordType::A, 1, false, false);
+        let aaaa = CacheKey::new("example.com", RecordType::AAAA, 1, false, false);
         assert!(cache.insert(a.clone(), &a_response(300)));
         assert!(cache.insert(aaaa.clone(), &a_response(300)));
         assert!(cache.get(&aaaa).is_some());
@@ -547,7 +575,13 @@ mod tests {
         let cache = ResponseCache::new(4);
         let inserted = SHARDS * 8;
         for index in 0..inserted {
-            let key = CacheKey::new(&format!("host{index}.example.com"), RecordType::A, 1, false);
+            let key = CacheKey::new(
+                &format!("host{index}.example.com"),
+                RecordType::A,
+                1,
+                false,
+                false,
+            );
             assert!(cache.insert(key, &a_response(300)));
         }
         let stats = cache.stats();
@@ -565,6 +599,42 @@ mod tests {
     }
 
     #[test]
+    fn full_shard_purges_expired_entries_before_evicting_live_ones() {
+        let cache = ResponseCache::new(1);
+        let expired = CacheKey::new("expired.example.com", RecordType::A, 1, false, false);
+        let fresh = CacheKey::new("fresh.example.com", RecordType::A, 1, false, false);
+        let shard = shard_index(&expired);
+        assert!(cache.insert(expired.clone(), &a_response(1)));
+        // Pick a second key that hashes into the same shard.
+        let mut candidate = fresh;
+        for i in 0..10_000 {
+            let next = CacheKey::new(
+                &format!("fresh-{i}.example.com"),
+                RecordType::A,
+                1,
+                false,
+                false,
+            );
+            if shard_index(&next) == shard {
+                candidate = next;
+                break;
+            }
+        }
+        assert_eq!(shard_index(&candidate), shard);
+        // Backdate the first entry past its TTL.
+        cache.shards[shard]
+            .lock()
+            .entries
+            .get_mut(&expired)
+            .unwrap()
+            .inserted = Instant::now() - Duration::from_secs(5);
+
+        assert!(cache.insert(candidate.clone(), &a_response(300)));
+        assert_eq!(cache.stats().evictions, 0);
+        assert!(cache.get(&candidate).is_some());
+    }
+
+    #[test]
     fn hit_ratio_reports_whole_percent() {
         let stats = CacheStats {
             hits: 3,
@@ -576,15 +646,20 @@ mod tests {
     }
 
     #[test]
-    fn cache_key_carries_the_question_and_the_dnssec_ok_bit() {
-        let plain = CacheKey::new("example.com", RecordType::A, 1, false);
+    fn cache_key_carries_the_question_and_dnssec_bits() {
+        let plain = CacheKey::new("example.com", RecordType::A, 1, false, false);
         assert_eq!(plain.name(), "example.com");
         assert_eq!(plain.record_type, 1);
         assert_eq!(plain.class, 1);
         assert_ne!(
             plain,
-            CacheKey::new("example.com", RecordType::A, 1, true),
+            CacheKey::new("example.com", RecordType::A, 1, true, false),
             "a validating client's answer must not be replayed to a plain one"
+        );
+        assert_ne!(
+            plain,
+            CacheKey::new("example.com", RecordType::A, 1, false, true),
+            "a CD=1 client's answer must not be replayed to a CD=0 client"
         );
     }
 

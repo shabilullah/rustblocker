@@ -290,9 +290,28 @@ impl ParallelForwarder {
         self.cache.flush()
     }
 
-    /// Update the upstream timeout without rebuilding resolvers.
+    /// Update the upstream timeout and rebuild UDP/TCP clients so raising the
+    /// timeout takes effect immediately without flushing the cache or resetting health.
     pub fn set_timeout(&mut self, timeout_secs: u64) {
-        self.timeout = Duration::from_secs(timeout_secs);
+        let timeout = Duration::from_secs(timeout_secs.max(1));
+        self.timeout = timeout;
+        let clients = self
+            .clients
+            .iter()
+            .map(|client| {
+                let provider = TokioRuntimeProvider::default();
+                let udp = UdpClientStream::builder(client.address, provider.clone())
+                    .with_timeout(Some(timeout))
+                    .exchange();
+                UpstreamClient {
+                    udp,
+                    address: client.address,
+                    timeout,
+                    provider,
+                }
+            })
+            .collect();
+        self.clients = Arc::new(clients);
     }
 
     pub fn set_strategy(&mut self, strategy: ForwardStrategy) {
@@ -452,6 +471,7 @@ impl ParallelForwarder {
                     .await
             }
             Err(_) => {
+                self.record_failure(0);
                 warn!("Upstream resolver timed out, sending SERVFAIL");
                 Ok(ResolveResult {
                     info: send_servfail(request, response_handle).await?,
@@ -571,6 +591,9 @@ impl ParallelForwarder {
         }
 
         let max_parallel = self.max_adaptive_parallel.max(1).min(order.len());
+        let launched_on_timeout =
+            Arc::new(parking_lot::Mutex::new(Vec::with_capacity(max_parallel)));
+        let launched_ref = launched_on_timeout.clone();
         let result = timeout(self.timeout, async {
             let mut in_flight: FuturesUnordered<LookupFuture> = FuturesUnordered::new();
             let mut next = 0usize;
@@ -588,6 +611,7 @@ impl ParallelForwarder {
                 if let Some(client) = self.clients.get(idx).cloned() {
                     in_flight.push(lookup_future(idx, client, upstream_request.clone()));
                     launched.push(idx);
+                    launched_ref.lock().push(idx);
                 }
             };
 
@@ -686,6 +710,9 @@ impl ParallelForwarder {
             }
             Ok(Err(ForwardAttemptError::Response(e))) => Err(e),
             Err(_) => {
+                for idx in launched_on_timeout.lock().iter() {
+                    self.record_failure(*idx);
+                }
                 warn!("Adaptive upstream resolvers timed out, sending SERVFAIL");
                 Ok(ResolveResult {
                     info: send_servfail(request, response_handle).await?,
@@ -727,7 +754,12 @@ impl ParallelForwarder {
         message: Message,
         latency_us: u64,
     ) -> Result<ResolveResult> {
-        let mut message = downstream_message(message, request.metadata.id, request.edns.as_ref());
+        let mut message = downstream_message(
+            message,
+            request.metadata.id,
+            request.metadata.checking_disabled,
+            request.edns.as_ref(),
+        );
         if request.protocol() == Protocol::Udp {
             let payload = request.edns.as_ref().map_or(512, Edns::max_payload);
             reserve_opt_space(request, &mut message, payload);
@@ -884,9 +916,11 @@ fn reserve_opt_space(
 fn downstream_message(
     mut message: Message,
     request_id: u16,
+    checking_disabled: bool,
     client_edns: Option<&hickory_proto::op::Edns>,
 ) -> Message {
     message.metadata.id = request_id;
+    message.metadata.checking_disabled = checking_disabled;
     match (client_edns, &mut message.edns) {
         (Some(client_edns), Some(upstream_edns)) => {
             // The payload an upstream advertises describes what *it* can
@@ -954,6 +988,7 @@ fn cache_key_for(request: &hickory_server::server::Request) -> Option<CacheKey> 
         query.query_type(),
         u16::from(query.query_class()),
         dnssec_ok,
+        request.metadata.checking_disabled,
     ))
 }
 
@@ -1264,7 +1299,7 @@ mod tests {
         let mut client_edns = Edns::new();
         client_edns.set_max_payload(1232);
 
-        let response = downstream_message(message, 7, Some(&client_edns));
+        let response = downstream_message(message, 7, false, Some(&client_edns));
 
         assert_eq!(
             response.edns.as_ref().map(Edns::max_payload),
@@ -1317,7 +1352,7 @@ mod tests {
         let mut client_edns = Edns::new();
         client_edns.set_max_payload(1232);
 
-        let response = downstream_message(message, 7, Some(&client_edns));
+        let response = downstream_message(message, 7, true, Some(&client_edns));
 
         assert_eq!(response.metadata.id, 7);
         assert_eq!(
@@ -1353,7 +1388,7 @@ mod tests {
         let mut message = Message::response(99, hickory_proto::op::OpCode::Query);
         message.edns = Some(Edns::new());
 
-        let response = downstream_message(message, 7, None);
+        let response = downstream_message(message, 7, false, None);
 
         assert!(response.edns.is_none());
     }
@@ -1455,5 +1490,26 @@ mod tests {
 
         forwarder.record_success(0, 1);
         assert_eq!(forwarder.adaptive_order()[0], 0);
+    }
+
+    #[tokio::test]
+    async fn set_timeout_rebuilds_clients_with_new_timeout() {
+        let mut forwarder = ParallelForwarder::new(
+            &[UpstreamConfig {
+                address: "1.1.1.1".to_string(),
+                port: Some(53),
+            }],
+            2,
+        )
+        .expect("forwarder construction");
+        assert_eq!(forwarder.clients[0].timeout, Duration::from_secs(2));
+
+        forwarder.set_timeout(9);
+        assert_eq!(forwarder.timeout, Duration::from_secs(9));
+        assert_eq!(forwarder.clients[0].timeout, Duration::from_secs(9));
+
+        forwarder.set_timeout(0);
+        assert_eq!(forwarder.timeout, Duration::from_secs(1));
+        assert_eq!(forwarder.clients[0].timeout, Duration::from_secs(1));
     }
 }
