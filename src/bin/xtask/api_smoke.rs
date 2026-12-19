@@ -845,7 +845,14 @@ fn dashboard_stats_latency(r: &mut Runner, cfg: &SmokeConfig) {
     }
     let seed_ms = seed_start.elapsed().as_millis() as u64;
 
-    // Force a fresh startup so rollup backfill (when implemented) runs from DB state.
+    // Force a fresh startup so rollup backfill (when implemented) aggregates all
+    // seeded rows from query_log even when prior real stats already exist.
+    let reset_rollups_sql = "DELETE FROM stats_hourly; DELETE FROM stats_clients_daily; DELETE FROM stats_blocked_domains_daily; DELETE FROM stats_resolvers_daily;";
+    let _ = r.remote_root(&format!(
+        "sqlite3 {} {} >/dev/null 2>&1 || true",
+        shell_quote(&cfg.remote_db_path),
+        shell_quote(reset_rollups_sql)
+    ));
     let _ = r.ssh_status("rc-service rustblocker restart >/dev/null 2>&1 || systemctl restart rustblocker >/dev/null 2>&1");
     let mut healthy = false;
     for _ in 0..30 {
