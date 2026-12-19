@@ -46,6 +46,15 @@
         return data;
     }
 
+    function escapeHtml(value) {
+        return String(value ?? '')
+            .replaceAll('&', '&amp;')
+            .replaceAll('<', '&lt;')
+            .replaceAll('>', '&gt;')
+            .replaceAll('"', '&quot;')
+            .replaceAll("'", '&#39;');
+    }
+
     function summarizeNonJson(text) {
         const trimmed = text.trim();
         if (!trimmed) return '';
@@ -136,12 +145,12 @@
 
         const clientsDiv = document.getElementById('stats-top-clients');
         clientsDiv.innerHTML = stats.top_clients.length
-            ? stats.top_clients.map(c => `<div class="flex justify-between text-xs"><span class="font-mono text-gray-300">${c.ip}</span><span class="text-gray-400">${c.count.toLocaleString()}</span></div>`).join('')
+            ? stats.top_clients.map(c => `<div class="flex justify-between text-xs"><span class="font-mono text-gray-300">${escapeHtml(c.ip)}</span><span class="text-gray-400">${Number(c.count || 0).toLocaleString()}</span></div>`).join('')
             : '<div class="text-gray-500 text-xs">No data yet</div>';
 
         const blockedDiv = document.getElementById('stats-top-blocked-domains');
         blockedDiv.innerHTML = stats.top_blocked_domains.length
-            ? stats.top_blocked_domains.map(d => `<div class="flex justify-between text-xs gap-2"><span class="font-mono text-gray-300 truncate max-w-[140px] sm:max-w-xs">${d.domain}</span><span class="text-gray-400 flex-shrink-0">${d.count.toLocaleString()}</span></div>`).join('')
+            ? stats.top_blocked_domains.map(d => `<div class="flex justify-between text-xs gap-2"><span class="font-mono text-gray-300 truncate max-w-[140px] sm:max-w-xs">${escapeHtml(d.domain)}</span><span class="text-gray-400 flex-shrink-0">${Number(d.count || 0).toLocaleString()}</span></div>`).join('')
             : '<div class="text-gray-500 text-xs">No data yet</div>';
 
         const upstreamDiv = document.getElementById('stats-upstream-resolvers');
@@ -156,11 +165,11 @@
                 </tr></thead>
                 <tbody>${stats.upstream_stats.map(u => `
                     <tr class="border-b border-gray-700/50">
-                        <td class="py-1.5 px-2 font-mono">${u.resolver}</td>
-                        <td class="py-1.5 px-2 text-right">${u.count.toLocaleString()}</td>
-                        <td class="py-1.5 px-2 text-right text-gray-300">${formatLatency(u.avg_latency_us)}</td>
-                        <td class="py-1.5 px-2 text-right text-gray-400">${formatLatency(u.min_latency_us)}</td>
-                        <td class="py-1.5 px-2 text-right text-gray-400">${formatLatency(u.max_latency_us)}</td>
+                        <td class="py-1.5 px-2 font-mono">${escapeHtml(u.resolver)}</td>
+                        <td class="py-1.5 px-2 text-right">${Number(u.count || 0).toLocaleString()}</td>
+                        <td class="py-1.5 px-2 text-right text-gray-300">${escapeHtml(formatLatency(u.avg_latency_us))}</td>
+                        <td class="py-1.5 px-2 text-right text-gray-400">${escapeHtml(formatLatency(u.min_latency_us))}</td>
+                        <td class="py-1.5 px-2 text-right text-gray-400">${escapeHtml(formatLatency(u.max_latency_us))}</td>
                     </tr>`).join('')}
                 </tbody>
             </table></div>`
@@ -302,8 +311,8 @@
         }
         list.innerHTML = data.map(u =>
             `<div class="flex items-center justify-between px-4 py-2 border-b border-gray-700 last:border-0 gap-2">
-                <span class="font-mono text-sm break-all">${u.address}:${u.port}</span>
-                <button class="delete-upstream-btn text-red-400 hover:text-red-300 text-xs whitespace-nowrap flex-shrink-0" data-id="${u.id}">Remove</button>
+                <span class="font-mono text-sm break-all">${escapeHtml(u.address)}:${escapeHtml(u.port)}</span>
+                <button class="delete-upstream-btn text-red-400 hover:text-red-300 text-xs whitespace-nowrap flex-shrink-0" data-id="${escapeHtml(u.id)}">Remove</button>
             </div>`
         ).join('');
     }
@@ -312,18 +321,28 @@
         const address = document.getElementById('upstream-address').value.trim();
         const port = parseInt(document.getElementById('upstream-port').value) || 53;
         if (!address) return;
-        await fetch(API + '/upstreams', {
+        const resp = await fetch(API + '/upstreams', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({address, port})
         });
+        const data = await responseJson(resp, 'Add upstream API', {allowError: true, fallbackOnError: true});
+        if (!resp.ok) {
+            alert(data.error || `Failed to add upstream (HTTP ${resp.status})`);
+            return;
+        }
         document.getElementById('upstream-address').value = '';
         document.getElementById('upstream-port').value = '53';
         loadUpstreams();
     }
 
     async function deleteUpstream(id) {
-        await fetch(API + '/upstreams/' + id, {method: 'DELETE'});
+        const resp = await fetch(API + '/upstreams/' + id, {method: 'DELETE'});
+        if (!resp.ok) {
+            const data = await responseJson(resp, 'Delete upstream API', {allowError: true, fallbackOnError: true});
+            alert(data.error || `Failed to remove upstream (HTTP ${resp.status})`);
+            return;
+        }
         loadUpstreams();
     }
 
@@ -340,14 +359,14 @@
         list.innerHTML = data.map(s =>
             `<div class="px-4 py-3 border-b border-gray-700 last:border-0">
                 <div class="flex items-center justify-between mb-1">
-                    <span class="font-mono text-sm truncate max-w-[150px] sm:max-w-lg">${s.url}</span>
-                    <button class="delete-source-btn text-red-400 hover:text-red-300 text-xs ml-2" data-id="${s.id}">Remove</button>
+                    <span class="font-mono text-sm truncate max-w-[150px] sm:max-w-lg">${escapeHtml(s.url)}</span>
+                    <button class="delete-source-btn text-red-400 hover:text-red-300 text-xs ml-2" data-id="${escapeHtml(s.id)}">Remove</button>
                 </div>
                 <div class="flex flex-wrap gap-x-3 gap-y-1 text-xs text-gray-400">
-                    <span>Type: <span class="text-gray-300">${s.list_type}</span></span>
-                    <span>Every: <span class="text-gray-300">${s.update_interval_hours}h</span></span>
-                    <span>Last: <span class="${s.last_status && s.last_status.startsWith('ok') ? 'text-green-400' : s.last_status ? 'text-red-400' : 'text-gray-500'}">${s.last_updated || 'never'}</span></span>
-                    <span>Status: <span class="${s.last_status && s.last_status.startsWith('ok') ? 'text-green-400' : s.last_status ? 'text-red-400' : 'text-gray-500'}">${s.last_status || 'pending'}</span></span>
+                    <span>Type: <span class="text-gray-300">${escapeHtml(s.list_type)}</span></span>
+                    <span>Every: <span class="text-gray-300">${escapeHtml(s.update_interval_hours)}h</span></span>
+                    <span>Last: <span class="${s.last_status && s.last_status.startsWith('ok') ? 'text-green-400' : s.last_status ? 'text-red-400' : 'text-gray-500'}">${escapeHtml(s.last_updated || 'never')}</span></span>
+                    <span>Status: <span class="${s.last_status && s.last_status.startsWith('ok') ? 'text-green-400' : s.last_status ? 'text-red-400' : 'text-gray-500'}">${escapeHtml(s.last_status || 'pending')}</span></span>
                 </div>
             </div>`
         ).join('');
@@ -380,7 +399,12 @@
     }
 
     async function deleteSource(id) {
-        await fetch(API + '/sources/' + id, {method: 'DELETE'});
+        const resp = await fetch(API + '/sources/' + id, {method: 'DELETE'});
+        if (!resp.ok) {
+            const data = await responseJson(resp, 'Delete source API', {allowError: true, fallbackOnError: true});
+            showSourceStatus(`Error: ${data.error || `HTTP ${resp.status}`}`, false);
+            return;
+        }
         loadSources();
     }
 
@@ -417,7 +441,7 @@
         const total = data.total || 0;
 
         document.getElementById(type + '-count').textContent =
-            s.search ? `${domains.length} matches (${total} total)` : `${total} domains`;
+            s.search ? `${total} matches` : `${total} domains`;
 
         const list = document.getElementById(type + '-list');
         if (!domains.length) {
@@ -425,8 +449,8 @@
         } else {
             list.innerHTML = domains.map(d =>
                 `<div class="flex items-center justify-between px-4 py-2 border-b border-gray-700 last:border-0 gap-2">
-                    <span class="font-mono text-sm break-all">${d.domain}</span>
-                    <button class="delete-domain-btn text-red-400 hover:text-red-300 text-xs whitespace-nowrap flex-shrink-0" data-type="${type}" data-id="${d.id}">Remove</button>
+                    <span class="font-mono text-sm break-all">${escapeHtml(d.domain)}</span>
+                    <button class="delete-domain-btn text-red-400 hover:text-red-300 text-xs whitespace-nowrap flex-shrink-0" data-type="${escapeHtml(type)}" data-id="${escapeHtml(d.id)}">Remove</button>
                 </div>`
             ).join('');
         }
@@ -434,10 +458,13 @@
         const pag = document.getElementById(type + '-pagination');
         const prevDisabled = s.offset <= 0 ? 'disabled opacity-50' : '';
         const nextDisabled = s.offset + PAGE_SIZE >= total ? 'disabled opacity-50' : '';
+        const rangeText = total === 0
+            ? '0 of 0'
+            : `${s.offset + 1}–${Math.min(s.offset + PAGE_SIZE, total)} of ${total}`;
         pag.innerHTML = `
-            <button class="page-prev-btn bg-gray-700 hover:bg-gray-600 px-3 py-1 rounded text-sm ${prevDisabled}" data-type="${type}" data-delta="${-PAGE_SIZE}">Prev</button>
-            <span class="text-sm text-gray-400">${s.offset + 1}–${Math.min(s.offset + PAGE_SIZE, total)} of ${total}</span>
-            <button class="page-next-btn bg-gray-700 hover:bg-gray-600 px-3 py-1 rounded text-sm ${nextDisabled}" data-type="${type}" data-delta="${PAGE_SIZE}">Next</button>
+            <button class="page-prev-btn bg-gray-700 hover:bg-gray-600 px-3 py-1 rounded text-sm ${prevDisabled}" data-type="${escapeHtml(type)}" data-delta="${-PAGE_SIZE}">Prev</button>
+            <span class="text-sm text-gray-400">${rangeText}</span>
+            <button class="page-next-btn bg-gray-700 hover:bg-gray-600 px-3 py-1 rounded text-sm ${nextDisabled}" data-type="${escapeHtml(type)}" data-delta="${PAGE_SIZE}">Next</button>
         `;
     }
 
@@ -450,11 +477,16 @@
         const input = document.getElementById(type + '-input');
         const domain = input.value.trim();
         if (!domain) return;
-        await fetch(API + '/' + type, {
+        const resp = await fetch(API + '/' + type, {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({domain})
         });
+        if (!resp.ok) {
+            const data = await responseJson(resp, `Add ${type} API`, {allowError: true, fallbackOnError: true});
+            showStatus(type, 'Error: ' + (data.error || `HTTP ${resp.status}`), true);
+            return;
+        }
         input.value = '';
         state[type].offset = 0;
         state[type].search = '';
@@ -462,7 +494,12 @@
     }
 
     async function deleteDomain(type, id) {
-        await fetch(API + '/' + type + '/' + id, {method: 'DELETE'});
+        const resp = await fetch(API + '/' + type + '/' + id, {method: 'DELETE'});
+        if (!resp.ok) {
+            const data = await responseJson(resp, `Delete ${type} API`, {allowError: true, fallbackOnError: true});
+            showStatus(type, 'Error: ' + (data.error || `HTTP ${resp.status}`), true);
+            return;
+        }
         loadDomainList(type);
     }
 
@@ -546,8 +583,8 @@
         }
         list.innerHTML = data.map(r =>
             `<div class="flex items-center justify-between px-4 py-2 border-b border-gray-700 last:border-0 gap-2">
-                <span class="font-mono text-sm break-all">${r.domain} &rarr; ${r.ipv4 || '-'} ${r.ipv6 || ''}</span>
-                <button class="delete-rewrite-btn text-red-400 hover:text-red-300 text-xs whitespace-nowrap flex-shrink-0" data-id="${r.id}">Remove</button>
+                <span class="font-mono text-sm break-all">${escapeHtml(r.domain)} &rarr; ${escapeHtml(r.ipv4 || '-')} ${escapeHtml(r.ipv6 || '')}</span>
+                <button class="delete-rewrite-btn text-red-400 hover:text-red-300 text-xs whitespace-nowrap flex-shrink-0" data-id="${escapeHtml(r.id)}">Remove</button>
             </div>`
         ).join('');
     }
@@ -557,11 +594,16 @@
         const ipv4 = document.getElementById('rewrite-ipv4').value.trim() || null;
         const ipv6 = document.getElementById('rewrite-ipv6').value.trim() || null;
         if (!domain) return;
-        await fetch(API + '/rewrites', {
+        const resp = await fetch(API + '/rewrites', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({domain, ipv4, ipv6})
         });
+        if (!resp.ok) {
+            const data = await responseJson(resp, 'Add rewrite API', {allowError: true, fallbackOnError: true});
+            alert(data.error || `Failed to add rewrite (HTTP ${resp.status})`);
+            return;
+        }
         document.getElementById('rewrite-domain').value = '';
         document.getElementById('rewrite-ipv4').value = '';
         document.getElementById('rewrite-ipv6').value = '';
@@ -569,7 +611,12 @@
     }
 
     async function deleteRewrite(id) {
-        await fetch(API + '/rewrites/' + id, {method: 'DELETE'});
+        const resp = await fetch(API + '/rewrites/' + id, {method: 'DELETE'});
+        if (!resp.ok) {
+            const data = await responseJson(resp, 'Delete rewrite API', {allowError: true, fallbackOnError: true});
+            alert(data.error || `Failed to remove rewrite (HTTP ${resp.status})`);
+            return;
+        }
         loadRewrites();
     }
 
@@ -600,11 +647,11 @@
             
             container.innerHTML = `
                 <div class="space-y-2 text-sm">
-                    <div><span class="text-gray-400">Domain:</span> <span class="font-mono">${status.domain}</span></div>
-                    <div><span class="text-gray-400">Issued:</span> ${issuedDate}</div>
-                    <div><span class="text-gray-400">Expires:</span> ${expiresDate}</div>
-                    <div><span class="text-gray-400">Days Remaining:</span> <span class="${color} font-semibold">${daysRemaining} days</span></div>
-                    <div><span class="text-gray-400">Last Renewed:</span> ${renewedDate}</div>
+                    <div><span class="text-gray-400">Domain:</span> <span class="font-mono">${escapeHtml(status.domain)}</span></div>
+                    <div><span class="text-gray-400">Issued:</span> ${escapeHtml(issuedDate)}</div>
+                    <div><span class="text-gray-400">Expires:</span> ${escapeHtml(expiresDate)}</div>
+                    <div><span class="text-gray-400">Days Remaining:</span> <span class="${color} font-semibold">${escapeHtml(daysRemaining)} days</span></div>
+                    <div><span class="text-gray-400">Last Renewed:</span> ${escapeHtml(renewedDate)}</div>
                 </div>
             `;
         } catch (e) {
@@ -663,28 +710,23 @@
         }
 
         try {
-            await fetch(API + '/settings', {
-                method: 'PUT',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({key: 'domain', value: domain})
-            });
-            await fetch(API + '/settings', {
-                method: 'PUT',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({key: 'acme_email', value: email})
-            });
-            if (token) {
-                await fetch(API + '/settings', {
+            const updates = [
+                {key: 'domain', value: domain},
+                {key: 'acme_email', value: email},
+                ...(token ? [{key: 'cloudflare_api_token', value: token}] : []),
+                {key: 'wildcard_cert', value: wildcard ? 'true' : 'false'},
+            ];
+            for (const payload of updates) {
+                const resp = await fetch(API + '/settings', {
                     method: 'PUT',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({key: 'cloudflare_api_token', value: token})
+                    body: JSON.stringify(payload)
                 });
+                if (!resp.ok) {
+                    const data = await responseJson(resp, 'Save HTTPS setting API', {allowError: true, fallbackOnError: true});
+                    throw new Error(data.error || `Failed to save ${payload.key} (HTTP ${resp.status})`);
+                }
             }
-            await fetch(API + '/settings', {
-                method: 'PUT',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({key: 'wildcard_cert', value: wildcard ? 'true' : 'false'})
-            });
             alert('Settings saved successfully');
             document.getElementById('https-cloudflare-token').value = '';
         } catch (e) {
@@ -717,10 +759,10 @@
                 statusDiv.innerHTML = '<p class="text-green-400">Certificate request started in background. Check status in a few minutes.</p>';
                 setTimeout(() => loadCertificateStatus(), 60000);
             } else {
-                statusDiv.innerHTML = `<p class="text-red-400">Error: ${result.error || 'Request failed'}</p>`;
+                statusDiv.innerHTML = `<p class="text-red-400">Error: ${escapeHtml(result.error || 'Request failed')}</p>`;
             }
         } catch (e) {
-            statusDiv.innerHTML = `<p class="text-red-400">Request failed: ${e.message}</p>`;
+            statusDiv.innerHTML = `<p class="text-red-400">Request failed: ${escapeHtml(e.message)}</p>`;
         } finally {
             document.getElementById('request-cert-btn').disabled = false;
         }
@@ -753,10 +795,10 @@
                 statusDiv.innerHTML = '<p class="text-green-400">Certificate renewal started in background. Check status in a few minutes.</p>';
                 setTimeout(() => loadCertificateStatus(), 60000);
             } else {
-                statusDiv.innerHTML = `<p class="text-red-400">Error: ${result.error || 'Renewal failed'}</p>`;
+                statusDiv.innerHTML = `<p class="text-red-400">Error: ${escapeHtml(result.error || 'Renewal failed')}</p>`;
             }
         } catch (e) {
-            statusDiv.innerHTML = `<p class="text-red-400">Renewal failed: ${e.message}</p>`;
+            statusDiv.innerHTML = `<p class="text-red-400">Renewal failed: ${escapeHtml(e.message)}</p>`;
         } finally {
             document.getElementById('renew-cert-btn').disabled = false;
         }
@@ -805,9 +847,17 @@
                 addActivityEntry(entry);
             } catch {}
         };
-        activitySSE.onerror = () => {
+        activitySSE.onerror = async () => {
             activitySSE.close();
             activitySSE = null;
+            try {
+                const check = await fetch(API + '/auth/check', {cache: 'no-store'});
+                const data = await responseJson(check, 'Auth check API', {fallbackOnError: true});
+                if (!data.authenticated) {
+                    showLogin();
+                    return;
+                }
+            } catch {}
             activityReconnectTimer = setTimeout(connectActivitySSE, 2000);
         };
     }
@@ -899,8 +949,8 @@
         const div = document.createElement('div');
         const isFinal = entry.level === 'success' || entry.level === 'error';
         div.className = `flex gap-2 py-1 px-2 rounded ${bg}${isFinal ? '' : ' activity-latest animate-pulse'}`;
-        div.setAttribute('data-op-id', entry.op_id);
-        div.innerHTML = `<span class="text-gray-500 shrink-0">${time}</span><span class="${color} shrink-0 font-medium">${entry.op}</span><span class="text-gray-300">${entry.message}</span>`;
+        div.setAttribute('data-op-id', String(entry.op_id ?? ''));
+        div.innerHTML = `<span class="text-gray-500 shrink-0">${escapeHtml(time)}</span><span class="${color} shrink-0 font-medium">${escapeHtml(entry.op)}</span><span class="text-gray-300">${escapeHtml(entry.message)}</span>`;
         container.appendChild(div);
         const scrollContainer = document.getElementById('activity-body');
         scrollContainer.scrollTop = scrollContainer.scrollHeight;
@@ -991,25 +1041,25 @@
         form.innerHTML = fields.map(f => {
             if (f.key === 'allowed_networks') {
                 return `<div class="md:col-span-2">
-                    <label class="block text-sm text-gray-400 mb-1">${f.label}</label>
-                    <textarea id="setting-${f.key}" rows="2" placeholder="192.168.0.0/24, 10.0.0.0/22 (empty = allow all)"
-                        class="w-full bg-gray-700 border border-gray-600 rounded px-3 py-2 text-sm focus:outline-none focus:border-emerald-500">${data[f.key] || ''}</textarea>
+                    <label class="block text-sm text-gray-400 mb-1">${escapeHtml(f.label)}</label>
+                    <textarea id="setting-${escapeHtml(f.key)}" rows="2" placeholder="192.168.0.0/24, 10.0.0.0/22 (empty = allow all)"
+                        class="w-full bg-gray-700 border border-gray-600 rounded px-3 py-2 text-sm focus:outline-none focus:border-emerald-500">${escapeHtml(data[f.key] || '')}</textarea>
                 </div>`;
             }
             if (f.type === 'select') {
                 const current = data[f.key] || f.options[0].value;
                 const options = f.options.map(option =>
-                    `<option value="${option.value}"${current === option.value ? ' selected' : ''}>${option.label}</option>`
+                    `<option value="${escapeHtml(option.value)}"${current === option.value ? ' selected' : ''}>${escapeHtml(option.label)}</option>`
                 ).join('');
                 return `<div>
-                    <label class="block text-sm text-gray-400 mb-1">${f.label}</label>
-                    <select id="setting-${f.key}"
+                    <label class="block text-sm text-gray-400 mb-1">${escapeHtml(f.label)}</label>
+                    <select id="setting-${escapeHtml(f.key)}"
                         class="w-full bg-gray-700 border border-gray-600 rounded px-3 py-2 text-sm focus:outline-none focus:border-emerald-500">${options}</select>
                 </div>`;
             }
             return `<div>
-                <label class="block text-sm text-gray-400 mb-1">${f.label}</label>
-                <input id="setting-${f.key}" type="text" value="${data[f.key] || ''}"
+                <label class="block text-sm text-gray-400 mb-1">${escapeHtml(f.label)}</label>
+                <input id="setting-${escapeHtml(f.key)}" type="text" value="${escapeHtml(data[f.key] || '')}"
                     class="w-full bg-gray-700 border border-gray-600 rounded px-3 py-2 text-sm focus:outline-none focus:border-emerald-500">
             </div>`;
         }).join('');
@@ -1021,6 +1071,7 @@
         const restartKeys = ['listen_address', 'listen_port', 'log_level'];
         let needsRestart = false;
         let restartPending = false;
+        const errors = [];
         for (const key of keys) {
             const el = document.getElementById('setting-' + key);
             if (el) {
@@ -1035,12 +1086,21 @@
                         body: JSON.stringify({key, value: el.value})
                     });
                     const data = await responseJson(resp, 'Save setting API', {allowError: true, fallbackOnError: true});
-                    if (data.restart_pending) restartPending = true;
-                } catch {}
+                    if (!resp.ok) {
+                        errors.push(`${key}: ${data.error || `HTTP ${resp.status}`}`);
+                    } else if (data.restart_pending) {
+                        restartPending = true;
+                    }
+                } catch (e) {
+                    errors.push(`${key}: ${e.message || 'request failed'}`);
+                }
             }
         }
         const status = document.getElementById('settings-status');
-        if (restartPending) {
+        if (errors.length) {
+            status.textContent = 'Save failed: ' + errors.join('; ');
+            status.className = 'text-sm text-red-400';
+        } else if (restartPending) {
             status.textContent = 'Saved. Restarting to apply changes...';
             status.className = 'text-sm text-amber-400';
             waitForRestart('Settings applied and restarted');
@@ -1530,12 +1590,12 @@
         const now = new Date();
         const ts = q.timestamp || now.toISOString().slice(0, 19).replace('T', ' ');
         return `<tr class="border-b border-gray-700/50 hover:bg-gray-700/30 live-row">
-            <td class="py-1.5 px-2 text-gray-400 whitespace-nowrap">${ts}</td>
-            <td class="py-1.5 px-2 font-mono">${q.client_ip}</td>
-            <td class="py-1.5 px-2 font-mono truncate max-w-xs">${q.domain}</td>
-            <td class="py-1.5 px-2 text-gray-400">${q.query_type}</td>
-            <td class="py-1.5 px-2 font-medium ${actionColors[q.action] || 'text-gray-400'}">${q.action}</td>
-            <td class="py-1.5 px-2 font-mono text-gray-400">${q.resolver || '-'}</td>
+            <td class="py-1.5 px-2 text-gray-400 whitespace-nowrap">${escapeHtml(ts)}</td>
+            <td class="py-1.5 px-2 font-mono">${escapeHtml(q.client_ip)}</td>
+            <td class="py-1.5 px-2 font-mono truncate max-w-xs">${escapeHtml(q.domain)}</td>
+            <td class="py-1.5 px-2 text-gray-400">${escapeHtml(q.query_type)}</td>
+            <td class="py-1.5 px-2 font-medium ${actionColors[q.action] || 'text-gray-400'}">${escapeHtml(q.action)}</td>
+            <td class="py-1.5 px-2 font-mono text-gray-400">${escapeHtml(q.resolver || '-')}</td>
         </tr>`;
     }
 
@@ -1553,10 +1613,19 @@
                 while (tbody.children.length > STATS_PAGE) tbody.removeChild(tbody.lastChild);
             } catch {}
         };
-        eventSource.onerror = () => {
-            // Reconnect after 3s on error.
+        eventSource.onerror = async () => {
+            // Reconnect after 3s on error unless the session expired.
             eventSource.close();
             eventSource = null;
+            if (!liveEnabled) return;
+            try {
+                const check = await fetch(API + '/auth/check', {cache: 'no-store'});
+                const data = await responseJson(check, 'Auth check API', {fallbackOnError: true});
+                if (!data.authenticated) {
+                    showLogin();
+                    return;
+                }
+            } catch {}
             if (liveEnabled) reconnectTimer = setTimeout(connectSSE, 3000);
         };
     }
@@ -1704,7 +1773,14 @@
             checkHealth();
             loadDashboard();
         } else {
-            error.textContent = 'Invalid password';
+            const data = await responseJson(resp, 'Login API', {allowError: true, fallbackOnError: true});
+            if (resp.status === 429) {
+                error.textContent = data.error || 'Too many login attempts. Please wait and try again.';
+            } else if (resp.status === 403) {
+                error.textContent = data.error || 'Access denied.';
+            } else {
+                error.textContent = data.error || 'Invalid password';
+            }
             error.classList.remove('hidden');
         }
     }
