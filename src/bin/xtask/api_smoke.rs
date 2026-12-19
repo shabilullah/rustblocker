@@ -24,6 +24,7 @@ pub fn run(r: &mut Runner) -> Result<(), String> {
     bulk_import_failure_rollback(r, &cfg);
     startup_policy_read_failure(r, &cfg);
     query_log_prune(r, &cfg);
+    dashboard_stats_latency(r, &cfg);
     allowlist_delete(r);
     allowlist_stats(r, &cfg);
     upstream_protocol_fidelity(r, &cfg);
@@ -798,6 +799,194 @@ fn startup_policy_read_failure(r: &mut Runner, cfg: &SmokeConfig) {
         );
     }
 }
+fn dashboard_stats_latency(r: &mut Runner, cfg: &SmokeConfig) {
+    if !env_bool_or(r, "MOCK_STATS_BENCH", true) {
+        r.skip("dashboard-stats-latency", "disabled");
+        return;
+    }
+    if !(r.ssh_status("command -v sqlite3 >/dev/null 2>&1")
+        || (cfg.stress_install_sqlite3 && stress_install_sqlite3(r)))
+    {
+        r.fail(
+            "dashboard-stats-latency",
+            "sqlite3 unavailable; cannot seed query_log benchmark rows",
+        );
+        return;
+    }
+
+    let rows = r.env_u64_or("STATS_BENCH_ROWS", 100_000);
+    let prefix = format!("bench-{}", cfg.run_tag);
+    let seed_sql = format!(
+        "BEGIN;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows})
+         INSERT INTO query_log (timestamp, client_ip, domain, query_type, action, resolver, latency_us)
+         SELECT datetime('now', '-' || (i % 604800) || ' seconds'),
+                '10.0.' || ((i % 4) + 1) || '.' || ((i % 20) + 1),
+                '{prefix}-' || (i % 200) || '.example',
+                CASE (i % 3) WHEN 0 THEN 'A' WHEN 1 THEN 'AAAA' ELSE 'HTTPS' END,
+                CASE (i % 4) WHEN 0 THEN 'blocked' WHEN 1 THEN 'allowed' WHEN 2 THEN 'rewritten' ELSE 'forwarded' END,
+                CASE (i % 4) WHEN 0 THEN NULL WHEN 2 THEN NULL ELSE ('1.1.1.' || ((i % 3) + 1) || ':53') END,
+                CASE (i % 4) WHEN 0 THEN NULL WHEN 2 THEN NULL ELSE (1000 + (i % 50000)) END
+         FROM n;
+         COMMIT;"
+    );
+    let seed_cmd = format!(
+        "sqlite3 {} {}",
+        shell_quote(&cfg.remote_db_path),
+        shell_quote(&seed_sql)
+    );
+    let seed_start = Instant::now();
+    if let Err(error) = r.remote_root(&seed_cmd) {
+        r.fail(
+            "dashboard-stats-latency",
+            format!("seed {rows} rows failed: {error}"),
+        );
+        return;
+    }
+    let seed_ms = seed_start.elapsed().as_millis() as u64;
+
+    // Force a fresh startup so rollup backfill (when implemented) runs from DB state.
+    let _ = r.ssh_status("rc-service rustblocker restart >/dev/null 2>&1 || systemctl restart rustblocker >/dev/null 2>&1");
+    let mut healthy = false;
+    for _ in 0..30 {
+        thread::sleep(Duration::from_secs(1));
+        if r.curl_code("GET", "/api/health", None).unwrap_or(0) == 200 {
+            healthy = true;
+            break;
+        }
+    }
+    if !healthy {
+        r.fail(
+            "dashboard-stats-latency",
+            "service did not become healthy after seeding benchmark rows",
+        );
+        return;
+    }
+    let _ = r.curl_code(
+        "POST",
+        "/api/auth/login",
+        Some(json!({ "password": cfg.webui_password })),
+    );
+
+    let db_bytes = remote_file_size(r, &cfg.remote_db_path);
+    let measure = |r: &mut Runner, path: &str| -> (u64, Value) {
+        let mut samples = Vec::with_capacity(3);
+        let mut last = Value::Null;
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            if let Ok(val) = r.curl_json("GET", path, None) {
+                last = val;
+            }
+            samples.push(t0.elapsed().as_millis() as u64);
+        }
+        samples.sort_unstable();
+        (samples[1], last)
+    };
+
+    let (stats_ms, stats_val) = measure(r, "/api/stats?limit=10");
+    let (trend_1d_ms, trend_1d_val) = measure(r, "/api/stats/trend?days=1");
+    let (trend_all_ms, trend_all_val) = measure(r, "/api/stats/trend?days=0");
+
+    let total_queries = json_u64_key(&stats_val, "total_queries").unwrap_or(0);
+    let blocked = json_u64_key(&stats_val, "blocked").unwrap_or(0);
+    let forwarded = json_u64_key(&stats_val, "forwarded").unwrap_or(0);
+    let has_top_domains = stats_val.get("top_domains").is_some();
+    let top_clients_len = stats_val
+        .get("top_clients")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let top_blocked_len = stats_val
+        .get("top_blocked_domains")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let upstream_stats_len = stats_val
+        .get("upstream_stats")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let trend_1d_len = trend_1d_val.as_array().map_or(0, Vec::len);
+    let trend_all_len = trend_all_val.as_array().map_or(0, Vec::len);
+
+    // Clean up benchmark rows and reset rollup tables (if present) so the next
+    // restart re-aggregates only the real rows left in query_log.
+    let cleanup_sql = format!(
+        "DELETE FROM query_log WHERE domain LIKE '{prefix}-%';
+         DELETE FROM stats_hourly;
+         DELETE FROM stats_clients_daily;
+         DELETE FROM stats_blocked_domains_daily;
+         DELETE FROM stats_resolvers_daily;"
+    );
+    let cleanup_raw_sql = format!("DELETE FROM query_log WHERE domain LIKE '{prefix}-%';");
+    let _ = r.remote_root(&format!(
+        "sqlite3 {} {} >/dev/null 2>&1 || sqlite3 {} {} >/dev/null 2>&1",
+        shell_quote(&cfg.remote_db_path),
+        shell_quote(&cleanup_sql),
+        shell_quote(&cfg.remote_db_path),
+        shell_quote(&cleanup_raw_sql),
+    ));
+    let _ = r.ssh_status("rc-service rustblocker restart >/dev/null 2>&1 || systemctl restart rustblocker >/dev/null 2>&1");
+    for _ in 0..30 {
+        thread::sleep(Duration::from_secs(1));
+        if r.curl_code("GET", "/api/health", None).unwrap_or(0) == 200 {
+            break;
+        }
+    }
+    let _ = r.curl_code(
+        "POST",
+        "/api/auth/login",
+        Some(json!({ "password": cfg.webui_password })),
+    );
+
+    let report_path = r
+        .env("STATS_BENCH_FILE")
+        .unwrap_or_else(|| "target/mock-dashboard-stats-baseline.json".to_string());
+    let payload = json!({
+        "build_id": cfg.mock_build_id,
+        "git_rev": cfg.git_rev,
+        "rows": rows,
+        "seed_ms": seed_ms,
+        "db_bytes": db_bytes,
+        "stats_ms": stats_ms,
+        "trend_1d_ms": trend_1d_ms,
+        "trend_all_ms": trend_all_ms,
+        "total_queries": total_queries,
+        "blocked": blocked,
+        "forwarded": forwarded,
+        "has_top_domains": has_top_domains,
+        "top_clients_len": top_clients_len,
+        "top_blocked_len": top_blocked_len,
+        "upstream_stats_len": upstream_stats_len,
+    });
+    if let Some(parent) = Path::new(&report_path).parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(
+        &report_path,
+        serde_json::to_string_pretty(&payload).unwrap_or_default(),
+    );
+
+    let ok = total_queries >= rows
+        && top_clients_len > 0
+        && top_blocked_len > 0
+        && upstream_stats_len > 0
+        && trend_1d_len == 40
+        && trend_all_len == 40;
+    if ok {
+        r.ok(
+            "dashboard-stats-latency",
+            format!(
+                "rows={rows} stats_ms={stats_ms} trend_1d_ms={trend_1d_ms} trend_all_ms={trend_all_ms} db_bytes={db_bytes} has_top_domains={has_top_domains} total={total_queries} file={report_path}"
+            ),
+        );
+    } else {
+        r.fail(
+            "dashboard-stats-latency",
+            format!(
+                "rows={rows} stats_ms={stats_ms} trend_1d_ms={trend_1d_ms} trend_all_ms={trend_all_ms} total={total_queries} clients={top_clients_len} blocked_domains={top_blocked_len} upstreams={upstream_stats_len} trend_1d_len={trend_1d_len} trend_all_len={trend_all_len}"
+            ),
+        );
+    }
+}
+
 fn query_log_prune(r: &mut Runner, cfg: &SmokeConfig) {
     if !cfg.mock_query_log_prune_baseline {
         r.skip("query-log-prune", "disabled");
