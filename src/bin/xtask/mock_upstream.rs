@@ -352,6 +352,54 @@ fn parse_socket_addr(value: &str) -> Result<SocketAddr, String> {
         .ok_or_else(|| format!("address {value} resolved to nothing"))
 }
 
+/// Serve a local file over HTTP/1.1, re-reading it on every request so
+/// mock-deploy can swap list contents between refreshes.
+pub fn serve_file(args: Vec<String>) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let mut listen = None;
+    let mut file = None;
+    let mut args = args.into_iter();
+    while let Some(flag) = args.next() {
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match flag.as_str() {
+            "--listen" => listen = Some(parse_socket_addr(&value()?)?),
+            "--file" => file = Some(value()?),
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    let listen = listen.ok_or("--listen is required")?;
+    let file = file.ok_or("--file is required")?;
+    let listener = TcpListener::bind(listen).map_err(|err| format!("bind {listen}: {err}"))?;
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else {
+            continue;
+        };
+        let mut req_buf = [0_u8; 1024];
+        let _ = stream.read(&mut req_buf);
+        match std::fs::read(&file) {
+            Ok(body) => {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+            Err(_) => {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

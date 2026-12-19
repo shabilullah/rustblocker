@@ -482,6 +482,10 @@ fn run_sticky(r: &mut Runner, ctx: &BaselineRun) -> Result<(), String> {
     let prefix = format!("{}-sticky.rustblocker.test", ctx.run_tag);
     let full_path = format!("/tmp/{prefix}-full.list");
     let shrink_path = format!("/tmp/{prefix}-shrink.list");
+    let remote_xtask = format!("/tmp/rustblocker-sticky-http-{}", std::process::id());
+    let file_server_pid = format!("{remote_xtask}.pid");
+    let file_port = 55_462_u16;
+    let full_url = format!("http://127.0.0.1:{file_port}/list.txt");
     let domains = r.env_u64_or("STICKY_BASELINE_DOMAINS", 5_000);
     let keep = r.env_u64_or("STICKY_BASELINE_KEEP", 2_500);
     let file = r.env_or(
@@ -513,10 +517,41 @@ fn run_sticky(r: &mut Runner, ctx: &BaselineRun) -> Result<(), String> {
 
     if status == "running" && write_remote_sticky_list(r, &full_path, 1, domains, &prefix) {
         let _ = write_remote_sticky_list(r, &shrink_path, 1, keep, &prefix);
-        r.ok(
-            "sticky-baseline-files",
-            format!("wrote remote lists full={domains} keep={keep}"),
-        );
+        match r.detect_target() {
+            Ok(target) => {
+                let local_xtask = crate::core::binary_path(&target).with_file_name("xtask");
+                if let Err(error) = r.scp_to_remote(&local_xtask, &remote_xtask) {
+                    status = "file_failed".to_string();
+                    r.fail(
+                        "sticky-baseline-files",
+                        format!("failed to upload mock-http-file: {error}"),
+                    );
+                } else {
+                    let start_cmd = format!(
+                        "chmod +x {bin} && nohup {bin} mock-http-file --listen 127.0.0.1:{file_port} --file {file} >/dev/null 2>&1 & echo $! > {pid}; sleep 0.2",
+                        bin = shell_quote(&remote_xtask),
+                        file = shell_quote(&full_path),
+                        pid = shell_quote(&file_server_pid),
+                    );
+                    if let Err(error) = r.remote_root(&start_cmd) {
+                        status = "file_failed".to_string();
+                        r.fail(
+                            "sticky-baseline-files",
+                            format!("failed to start mock-http-file: {error}"),
+                        );
+                    } else {
+                        r.ok(
+                            "sticky-baseline-files",
+                            format!("wrote remote lists full={domains} keep={keep}"),
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                status = "file_failed".to_string();
+                r.fail("sticky-baseline-files", error);
+            }
+        }
     } else if status == "running" {
         status = "file_failed".to_string();
         r.fail(
@@ -555,7 +590,7 @@ fn run_sticky(r: &mut Runner, ctx: &BaselineRun) -> Result<(), String> {
         let resp = r.curl_body(
             "POST",
             "/api/sources",
-            Some(json!({"url": full_path, "list_type": "blocklist", "update_interval_hours": 24})),
+            Some(json!({"url": full_url, "list_type": "blocklist", "update_interval_hours": 24})),
         )?;
         let body = parse_body_json(&resp);
         source_id = body.get("id").and_then(Value::as_u64).unwrap_or(0);
@@ -809,6 +844,11 @@ fn run_sticky(r: &mut Runner, ctx: &BaselineRun) -> Result<(), String> {
         );
     }
 
+    let _ = r.remote_root(&format!(
+        "if [ -f {pid} ]; then kill $(cat {pid}) 2>/dev/null || true; rm -f {pid}; fi; rm -f {bin}",
+        pid = shell_quote(&file_server_pid),
+        bin = shell_quote(&remote_xtask),
+    ));
     sticky_cleanup(r, &prefix, source_id, &full_path, &shrink_path);
     r.ok(
         "sticky-baseline-cleanup",

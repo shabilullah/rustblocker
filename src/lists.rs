@@ -78,9 +78,13 @@ impl DomainStore {
 
     async fn load_url(&mut self, url: &str) -> Result<()> {
         info!("Fetching blocklist from {}...", url);
-        let content = reqwest::get(url)
+        let content = crate::db::source_http_client()
+            .get(url)
+            .send()
             .await
             .with_context(|| format!("Failed to fetch URL: {}", url))?
+            .error_for_status()
+            .with_context(|| format!("HTTP error fetching URL: {}", url))?
             .text()
             .await
             .with_context(|| format!("Failed to read response from: {}", url))?;

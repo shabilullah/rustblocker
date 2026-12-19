@@ -1632,12 +1632,52 @@ fn list_mutation_serialization(r: &mut Runner, cfg: &SmokeConfig) {
         return;
     }
 
+    let remote_xtask = format!("/tmp/rustblocker-mock-http-{}", std::process::id());
+    let file_server_pid = format!("{remote_xtask}.pid");
+    let file_port = 55_461_u16;
+    let source_url = format!("http://127.0.0.1:{file_port}/list.txt");
+    let target = match r.detect_target() {
+        Ok(target) => target,
+        Err(error) => {
+            r.fail("list-mutation-serialization", error);
+            let _ = r.remote_root(&format!("rm -f {}", shell_quote(&source_path)));
+            return;
+        }
+    };
+    let local_xtask = crate::core::binary_path(&target).with_file_name("xtask");
+    if let Err(error) = r.scp_to_remote(&local_xtask, &remote_xtask) {
+        r.fail(
+            "list-mutation-serialization",
+            format!("upload mock-http-file: {error}"),
+        );
+        let _ = r.remote_root(&format!("rm -f {}", shell_quote(&source_path)));
+        return;
+    }
+    let start_cmd = format!(
+        "chmod +x {bin} && nohup {bin} mock-http-file --listen 127.0.0.1:{file_port} --file {file} >/dev/null 2>&1 & echo $! > {pid}; sleep 0.2",
+        bin = shell_quote(&remote_xtask),
+        file = shell_quote(&source_path),
+        pid = shell_quote(&file_server_pid),
+    );
+    if let Err(error) = r.remote_root(&start_cmd) {
+        r.fail(
+            "list-mutation-serialization",
+            format!("start mock-http-file: {error}"),
+        );
+        let _ = r.remote_root(&format!(
+            "rm -f {} {}",
+            shell_quote(&source_path),
+            shell_quote(&remote_xtask)
+        ));
+        return;
+    }
+
     let source_id = r
         .curl_json(
             "POST",
             "/api/sources",
             Some(json!({
-                "url": source_path,
+                "url": source_url,
                 "list_type": "blocklist",
                 "update_interval_hours": 24
             })),
@@ -1692,7 +1732,12 @@ fn list_mutation_serialization(r: &mut Runner, cfg: &SmokeConfig) {
         r.curl_code("DELETE", &format!("/api/blocklist/{id}"), None)
             .ok()
     }) == Some(200);
-    let _ = r.remote_root(&format!("rm -f {}", shell_quote(&source_path)));
+    let _ = r.remote_root(&format!(
+        "if [ -f {pid} ]; then kill $(cat {pid}) 2>/dev/null || true; rm -f {pid}; fi; rm -f {path} {bin}",
+        pid = shell_quote(&file_server_pid),
+        path = shell_quote(&source_path),
+        bin = shell_quote(&remote_xtask),
+    ));
 
     if refresh_overlapped
         && refresh_ok

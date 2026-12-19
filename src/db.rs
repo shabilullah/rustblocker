@@ -30,13 +30,30 @@ use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::LazyLock;
+use std::time::Duration;
 use tracing::info;
 
 use crate::lists::DomainStore;
 
 const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+const SOURCE_FETCH_TIMEOUT_SECS: u64 = 30;
 const MIN_SOURCE_DOMAINS: usize = 10;
 const MIN_SOURCE_RETAINED_PERCENT: usize = 10;
+
+pub(crate) fn source_http_client() -> &'static reqwest::Client {
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(SOURCE_FETCH_TIMEOUT_SECS))
+            .build()
+            .expect("build source HTTP client")
+    });
+    &CLIENT
+}
+
+pub fn is_http_source_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
 
 pub type DbPool = Pool<SqliteConnectionManager>;
 
@@ -203,48 +220,44 @@ pub fn seed_defaults(pool: &DbPool) -> Result<(), DbError> {
     Ok(())
 }
 
-/// Fetch content from a URL or local file with a bounded response size.
-pub async fn fetch_source(path: &str) -> Result<String, String> {
-    let bytes = if path.starts_with("http://") || path.starts_with("https://") {
-        info!("Fetching from {}...", path);
-        let mut response = reqwest::get(path)
-            .await
-            .map_err(|e| format!("request failed: {e}"))?
-            .error_for_status()
-            .map_err(|e| format!("HTTP request failed: {e}"))?;
-        if response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/html"))
-        {
-            return Err("suspicious content type: text/html".to_string());
-        }
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_SOURCE_BYTES as u64)
-        {
+/// Fetch content from an HTTP(S) URL with a timeout and bounded response size.
+pub async fn fetch_source(url: &str) -> Result<String, String> {
+    if !is_http_source_url(url) {
+        return Err("source URL must start with http:// or https://".to_string());
+    }
+    info!("Fetching from {}...", url);
+    let mut response = source_http_client()
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("HTTP request failed: {e}"))?;
+    if response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/html"))
+    {
+        return Err("suspicious content type: text/html".to_string());
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_SOURCE_BYTES as u64)
+    {
+        return Err(format!("response exceeds {} byte limit", MAX_SOURCE_BYTES));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("response read failed: {e}"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_SOURCE_BYTES {
             return Err(format!("response exceeds {} byte limit", MAX_SOURCE_BYTES));
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| format!("response read failed: {e}"))?
-        {
-            if bytes.len().saturating_add(chunk.len()) > MAX_SOURCE_BYTES {
-                return Err(format!("response exceeds {} byte limit", MAX_SOURCE_BYTES));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        bytes
-    } else {
-        let metadata = std::fs::metadata(path).map_err(|e| format!("file metadata failed: {e}"))?;
-        if metadata.len() > MAX_SOURCE_BYTES as u64 {
-            return Err(format!("file exceeds {} byte limit", MAX_SOURCE_BYTES));
-        }
-        std::fs::read(path).map_err(|e| format!("file read failed: {e}"))?
-    };
+        bytes.extend_from_slice(&chunk);
+    }
     String::from_utf8(bytes).map_err(|e| format!("source is not UTF-8: {e}"))
 }
 
@@ -1455,8 +1468,6 @@ mod tests {
         let first = add_source(&pool, "memory://first", "blocklist", 24).unwrap();
         let second = add_source(&pool, "memory://second", "blocklist", 24).unwrap();
         let store = std::sync::Arc::new(parking_lot::RwLock::new(DomainStore::default()));
-        let first_path = std::env::temp_dir().join(format!("source-first-{first}.list"));
-        let second_path = std::env::temp_dir().join(format!("source-second-{second}.list"));
         let first_content = (0..10)
             .map(|index| format!("first-{index}.example.com"))
             .collect::<Vec<_>>()
@@ -1465,11 +1476,11 @@ mod tests {
             .map(|index| format!("second-{index}.example.com"))
             .collect::<Vec<_>>()
             .join("\n");
-        std::fs::write(&first_path, first_content).unwrap();
-        std::fs::write(&second_path, second_content).unwrap();
+        let (first_url, first_server) = spawn_http_source_server(first_content);
+        let (second_url, second_server) = spawn_http_source_server(second_content);
         let first_source = DbSource {
             id: first,
-            url: first_path.to_string_lossy().into_owned(),
+            url: first_url,
             list_type: "blocklist".to_string(),
             enabled: true,
             update_interval_hours: 24,
@@ -1478,7 +1489,7 @@ mod tests {
         };
         let second_source = DbSource {
             id: second,
-            url: second_path.to_string_lossy().into_owned(),
+            url: second_url,
             list_type: "blocklist".to_string(),
             enabled: true,
             update_interval_hours: 24,
@@ -1490,12 +1501,33 @@ mod tests {
             refresh_source(&pool, &first_source, Some(&store), None),
             refresh_source(&pool, &second_source, Some(&store), None),
         );
+        first_server.join().unwrap();
+        second_server.join().unwrap();
 
         assert!(first_status.starts_with("ok:"));
         assert!(second_status.starts_with("ok:"));
         let runtime = store.read();
         assert!(runtime.matches("first-0.example.com"));
         assert!(runtime.matches("second-0.example.com"));
+    }
+
+    fn spawn_http_source_server(body: String) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        (format!("http://{address}/list.txt"), handle)
     }
 
     #[test]
@@ -1608,18 +1640,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_source_rejects_oversized_file() {
-        let path = std::env::temp_dir().join(format!(
-            "oversized-source-{}-{}.list",
-            std::process::id(),
-            NEXT_DB.fetch_add(1, Ordering::Relaxed)
-        ));
-        let file = std::fs::File::create(&path).unwrap();
-        file.set_len(MAX_SOURCE_BYTES as u64 + 1).unwrap();
-        drop(file);
+    async fn fetch_source_rejects_local_file_path() {
+        let error = fetch_source("/etc/passwd").await.unwrap_err();
+        assert!(error.contains("http:// or https://"));
+    }
 
-        let error = fetch_source(path.to_str().unwrap()).await.unwrap_err();
-        std::fs::remove_file(path).unwrap();
+    #[tokio::test]
+    async fn fetch_source_rejects_oversized_http_response() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_SOURCE_BYTES + 1
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+
+        let error = fetch_source(&format!("http://{address}/list.txt"))
+            .await
+            .unwrap_err();
+        server.join().unwrap();
         assert!(error.contains("exceeds 67108864 byte limit"));
     }
 

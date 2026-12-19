@@ -28,6 +28,7 @@ fn run() -> Result<(), String> {
     match command.as_str() {
         "mock-deploy" => core::mock_deploy(args.collect()),
         "mock-upstream" => mock_upstream::run(args.collect()),
+        "mock-http-file" => mock_upstream::serve_file(args.collect()),
         "help" | "--help" | "-h" => {
             usage();
             Ok(())
@@ -47,5 +48,6 @@ fn usage() {
     eprintln!(
         "  cargo run --bin xtask -- mock-upstream --listen ADDR --role bad|good --tag TAG [--proxy ADDR] [--delay-ms N]"
     );
+    eprintln!("  cargo run --bin xtask -- mock-http-file --listen ADDR --file PATH");
     eprintln!("  runs native Rust mock-deploy scaffold; reads scripts/.deployenv");
 }

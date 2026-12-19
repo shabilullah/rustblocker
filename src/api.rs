@@ -4,6 +4,7 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use serde::Deserialize;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::LazyLock;
 use std::time::Duration;
 use tracing::warn;
 
@@ -108,7 +109,40 @@ fn schedule_restart(reason: &str, delay: Duration) {
     });
 }
 
-/// Resolve import content from either inline content or a URL.
+const ALLOWED_SETTING_KEYS: &[&str] = &[
+    "listen_address",
+    "listen_port",
+    "sinkhole_ipv4",
+    "sinkhole_ipv6",
+    "block_response_mode",
+    "log_level",
+    "upstream_timeout_secs",
+    "forward_strategy",
+    "adaptive_hedge_delay_ms",
+    "allowed_networks",
+    "stats_retention_days",
+    "domain",
+    "acme_email",
+    "acme_directory_url",
+    "cloudflare_api_token",
+    "wildcard_cert",
+];
+
+fn is_allowed_setting_key(key: &str) -> bool {
+    ALLOWED_SETTING_KEYS.contains(&key)
+}
+
+fn api_http_client() -> &'static reqwest::Client {
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("build API HTTP client")
+    });
+    &CLIENT
+}
+
+/// Resolve import content from either inline content or an HTTP(S) URL.
 async fn resolve_import_content(body: &BulkImport) -> Result<String, String> {
     if let Some(url) = &body.url {
         db::fetch_source(url).await
@@ -590,19 +624,7 @@ async fn test_cloudflare_connection(
         "Testing Cloudflare API token...",
     );
 
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            activity_log.error("cf-test", "Test Connection", &e.to_string());
-            return HttpResponse::Ok()
-                .json(serde_json::json!({"ok": false, "error": e.to_string()}));
-        }
-    };
-
-    let result = client
+    let result = api_http_client()
         .get("https://api.cloudflare.com/client/v4/zones?per_page=1")
         .header("Authorization", format!("Bearer {}", body.api_token))
         .send()
@@ -653,6 +675,16 @@ async fn update_setting(
 ) -> impl Responder {
     if !check_acl(&req, &acl) {
         return HttpResponse::Forbidden().json(serde_json::json!({"error": "access denied"}));
+    }
+
+    if !is_allowed_setting_key(&body.key) {
+        return HttpResponse::BadRequest()
+            .json(serde_json::json!({"error": format!("disallowed setting key: {}", body.key)}));
+    }
+    if body.key == "cloudflare_api_token" && body.value == "***masked***" {
+        return HttpResponse::BadRequest().json(
+            serde_json::json!({"error": "refusing to overwrite token with masked placeholder"}),
+        );
     }
 
     let strategy = if body.key == "forward_strategy" {
@@ -1575,9 +1607,13 @@ async fn auth_check(auth: web::Data<Arc<AuthState>>, req: HttpRequest) -> impl R
 async fn change_password(
     pool: web::Data<DbPool>,
     auth: web::Data<Arc<AuthState>>,
+    acl: web::Data<SharedAcl>,
     req: HttpRequest,
     body: web::Json<ChangePasswordPayload>,
 ) -> impl Responder {
+    if !check_acl(&req, &acl) {
+        return HttpResponse::Forbidden().json(serde_json::json!({"error": "access denied"}));
+    }
     if body.new_password.len() < 6 {
         return HttpResponse::BadRequest()
             .json(serde_json::json!({"error": "new password must be at least 6 characters"}));
@@ -1942,20 +1978,8 @@ async fn verify_sync_connection(
         },
     };
 
-    let client = match reqwest::Client::builder()
-        .cookie_store(true)
-        .timeout(Duration::from_secs(10))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return HttpResponse::Ok()
-                .json(serde_json::json!({"ok": false, "error": e.to_string()}));
-        }
-    };
-
     let login_url = format!("{}/api/auth/login", master_url);
-    let result = client
+    let result = api_http_client()
         .post(&login_url)
         .json(&serde_json::json!({"password": pw}))
         .send()
@@ -2150,6 +2174,130 @@ mod tests {
 
         let response = actix_web::test::call_service(&app, request).await;
         assert_eq!(response.status(), actix_web::http::StatusCode::FORBIDDEN);
+
+        drop(app);
+        drop(pool);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn settings_allowlist_blocks_auth_secrets_and_unknown_keys() {
+        assert!(super::is_allowed_setting_key("block_response_mode"));
+        assert!(super::is_allowed_setting_key("cloudflare_api_token"));
+        assert!(!super::is_allowed_setting_key("admin_password_hash"));
+        assert!(!super::is_allowed_setting_key("session_secret"));
+        assert!(!super::is_allowed_setting_key("sync_password"));
+        assert!(!super::is_allowed_setting_key("arbitrary_key"));
+    }
+
+    #[actix_web::test]
+    async fn update_setting_rejects_disallowed_key_and_masked_token() {
+        let db_path = std::env::temp_dir().join(format!(
+            "rb-setting-allowlist-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool = crate::db::create_pool(&db_path).unwrap();
+        crate::db::seed_defaults(&pool).unwrap();
+        crate::db::set_setting(&pool, "admin_password_hash", "orig-hash").unwrap();
+        crate::db::set_setting(&pool, "cloudflare_api_token", "real-token").unwrap();
+
+        let acl = Arc::new(RwLock::new(Acl::default()));
+        let forwarder = Arc::new(RwLock::new(
+            crate::forwarder::ParallelForwarder::new(&[], 5).unwrap(),
+        ));
+        let query_log = crate::stats::QueryLog::new(
+            pool.clone(),
+            Arc::new(std::sync::atomic::AtomicU64::new(30)),
+        )
+        .0;
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(actix_web::web::Data::new(pool.clone()))
+                .app_data(actix_web::web::Data::new(acl))
+                .app_data(actix_web::web::Data::new(
+                    crate::activity::ActivityLog::new(),
+                ))
+                .app_data(actix_web::web::Data::new(Arc::new(RwLock::new(
+                    std::net::Ipv4Addr::UNSPECIFIED,
+                ))))
+                .app_data(actix_web::web::Data::new(Arc::new(RwLock::new(
+                    std::net::Ipv6Addr::UNSPECIFIED,
+                ))))
+                .app_data(actix_web::web::Data::new(Arc::new(RwLock::new(
+                    crate::handler::BlockResponseMode::NxDomain,
+                ))))
+                .app_data(actix_web::web::Data::new(forwarder))
+                .app_data(actix_web::web::Data::from(query_log))
+                .route(
+                    "/api/settings",
+                    actix_web::web::put().to(super::update_setting),
+                ),
+        )
+        .await;
+
+        let req1 = actix_web::test::TestRequest::put()
+            .uri("/api/settings")
+            .peer_addr("127.0.0.1:12345".parse().unwrap())
+            .set_json(serde_json::json!({"key": "admin_password_hash", "value": "hijacked"}))
+            .to_request();
+        let resp1 = actix_web::test::call_service(&app, req1).await;
+        assert_eq!(resp1.status(), actix_web::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            crate::db::get_setting(&pool, "admin_password_hash").as_deref(),
+            Some("orig-hash")
+        );
+
+        let req2 = actix_web::test::TestRequest::put()
+            .uri("/api/settings")
+            .peer_addr("127.0.0.1:12345".parse().unwrap())
+            .set_json(serde_json::json!({"key": "cloudflare_api_token", "value": "***masked***"}))
+            .to_request();
+        let resp2 = actix_web::test::call_service(&app, req2).await;
+        assert_eq!(resp2.status(), actix_web::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            crate::db::get_setting(&pool, "cloudflare_api_token").as_deref(),
+            Some("real-token")
+        );
+
+        drop(app);
+        drop(pool);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[actix_web::test]
+    async fn change_password_enforces_acl() {
+        let db_path = std::env::temp_dir().join(format!(
+            "rb-pw-acl-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool = crate::db::create_pool(&db_path).unwrap();
+        let acl = Arc::new(RwLock::new(Acl::parse("127.0.0.0/8").unwrap()));
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(actix_web::web::Data::new(pool.clone()))
+                .app_data(actix_web::web::Data::new(Arc::new(AuthState::new())))
+                .app_data(actix_web::web::Data::new(acl))
+                .route(
+                    "/api/auth/password",
+                    actix_web::web::put().to(super::change_password),
+                ),
+        )
+        .await;
+        let req = actix_web::test::TestRequest::put()
+            .uri("/api/auth/password")
+            .peer_addr("192.0.2.10:12345".parse().unwrap())
+            .set_json(serde_json::json!({"current_password": "old", "new_password": "newpassword"}))
+            .to_request();
+        let resp = actix_web::test::call_service(&app, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::FORBIDDEN);
 
         drop(app);
         drop(pool);
