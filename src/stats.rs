@@ -121,6 +121,7 @@ pub struct QueryLog {
 
 const BATCH_SIZE: usize = 100;
 const FLUSH_INTERVAL_MS: u64 = 1000;
+const PRUNE_INTERVAL_SECS: u64 = 5;
 const VACUUM_AFTER_DELETED_ROWS: usize = 1_000;
 
 impl QueryLog {
@@ -210,6 +211,7 @@ impl QueryLog {
         let mut batch: Vec<QueryEntry> = Vec::with_capacity(BATCH_SIZE * 2);
         let mut interval =
             tokio::time::interval(tokio::time::Duration::from_millis(FLUSH_INTERVAL_MS));
+        let mut last_prune: Option<std::time::Instant> = None;
 
         loop {
             tokio::select! {
@@ -218,12 +220,17 @@ impl QueryLog {
                         Some(entry) => {
                             batch.push(entry);
                             if batch.len() >= BATCH_SIZE {
-                                Self::flush(&pool, &mut batch, retention.load(Ordering::Relaxed)).await;
+                                let should_prune = last_prune
+                                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(PRUNE_INTERVAL_SECS));
+                                Self::flush(&pool, &mut batch, retention.load(Ordering::Relaxed), should_prune).await;
+                                if should_prune {
+                                    last_prune = Some(std::time::Instant::now());
+                                }
                             }
                         }
                         None => {
                             if !batch.is_empty() {
-                                Self::flush(&pool, &mut batch, retention.load(Ordering::Relaxed)).await;
+                                Self::flush(&pool, &mut batch, retention.load(Ordering::Relaxed), true).await;
                             }
                             debug!("QueryLog writer shutting down");
                             return;
@@ -232,15 +239,25 @@ impl QueryLog {
                 }
                 _ = interval.tick() => {
                     if !batch.is_empty() {
-                        Self::flush(&pool, &mut batch, retention.load(Ordering::Relaxed)).await;
+                        let should_prune = last_prune
+                            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(PRUNE_INTERVAL_SECS));
+                        Self::flush(&pool, &mut batch, retention.load(Ordering::Relaxed), should_prune).await;
+                        if should_prune {
+                            last_prune = Some(std::time::Instant::now());
+                        }
                     }
                 }
             }
         }
     }
 
-    /// Insert a batch into SQLite and prune old records.
-    async fn flush(pool: &DbPool, batch: &mut Vec<QueryEntry>, retention_days: u64) {
+    /// Insert a batch into SQLite and optionally prune old records.
+    async fn flush(
+        pool: &DbPool,
+        batch: &mut Vec<QueryEntry>,
+        retention_days: u64,
+        should_prune: bool,
+    ) {
         if batch.is_empty() {
             return;
         }
@@ -248,7 +265,7 @@ impl QueryLog {
         let pool = pool.clone();
         let entries = std::mem::take(batch);
         if let Err(e) = tokio::task::spawn_blocking(move || {
-            Self::flush_entries(&pool, entries, retention_days);
+            Self::flush_entries_with_prune(&pool, entries, retention_days, should_prune);
         })
         .await
         {
@@ -256,7 +273,17 @@ impl QueryLog {
         }
     }
 
+    #[cfg(test)]
     fn flush_entries(pool: &DbPool, entries: Vec<QueryEntry>, retention_days: u64) {
+        Self::flush_entries_with_prune(pool, entries, retention_days, true);
+    }
+
+    fn flush_entries_with_prune(
+        pool: &DbPool,
+        entries: Vec<QueryEntry>,
+        retention_days: u64,
+        should_prune: bool,
+    ) {
         let conn = match pool.get() {
             Ok(c) => c,
             Err(e) => {
@@ -273,15 +300,29 @@ impl QueryLog {
             }
         };
 
-        for entry in entries {
-            let action_str = entry.action.to_string();
-            let query_type_str = entry.query_type.to_string();
-            let ip_str = entry.client_ip.to_string();
-            if let Err(e) = tx.execute(
-                "INSERT INTO query_log (timestamp, client_ip, domain, query_type, action, resolver, latency_us) VALUES (datetime('now'), ?1, ?2, ?3, ?4, ?5, ?6)",
-                rusqlite::params![ip_str, entry.domain, query_type_str, action_str, entry.resolver, entry.latency_us],
-            ) {
-                warn!("Failed to insert query log entry: {}", e);
+        match tx.prepare(
+            "INSERT INTO query_log (timestamp, client_ip, domain, query_type, action, resolver, latency_us) VALUES (datetime('now'), ?1, ?2, ?3, ?4, ?5, ?6)",
+        ) {
+            Ok(mut stmt) => {
+                for entry in entries {
+                    let action_str = entry.action.to_string();
+                    let query_type_str = entry.query_type.to_string();
+                    let ip_str = entry.client_ip.to_string();
+                    if let Err(e) = stmt.execute(rusqlite::params![
+                        ip_str,
+                        entry.domain,
+                        query_type_str,
+                        action_str,
+                        entry.resolver,
+                        entry.latency_us
+                    ]) {
+                        warn!("Failed to insert query log entry: {}", e);
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("Failed to prepare query log insert: {}", e);
+                return;
             }
         }
 
@@ -289,7 +330,7 @@ impl QueryLog {
             warn!("Failed to commit query log batch: {}", e);
         }
 
-        if retention_days > 0 {
+        if should_prune && retention_days > 0 {
             match conn.execute(
                 "DELETE FROM query_log WHERE timestamp < datetime('now', ?1)",
                 rusqlite::params![format!("-{} days", retention_days)],
