@@ -835,8 +835,16 @@ fn dashboard_stats_latency(r: &mut Runner, cfg: &SmokeConfig) {
         shell_quote(&cfg.remote_db_path),
         shell_quote(&seed_sql)
     );
+    // Stop first so no background QueryLog flush races with resetting the
+    // rollup tables before the startup backfill runs.
+    let _ = r.remote_root(
+        "systemctl stop rustblocker 2>/dev/null || rc-service rustblocker stop 2>/dev/null",
+    );
     let seed_start = Instant::now();
     if let Err(error) = r.remote_root(&seed_cmd) {
+        let _ = r.remote_root(
+            "systemctl start rustblocker 2>/dev/null || rc-service rustblocker start 2>/dev/null",
+        );
         r.fail(
             "dashboard-stats-latency",
             format!("seed {rows} rows failed: {error}"),
@@ -845,15 +853,21 @@ fn dashboard_stats_latency(r: &mut Runner, cfg: &SmokeConfig) {
     }
     let seed_ms = seed_start.elapsed().as_millis() as u64;
 
-    // Force a fresh startup so rollup backfill (when implemented) aggregates all
-    // seeded rows from query_log even when prior real stats already exist.
     let reset_rollups_sql = "DELETE FROM stats_hourly; DELETE FROM stats_clients_daily; DELETE FROM stats_blocked_domains_daily; DELETE FROM stats_resolvers_daily;";
     let _ = r.remote_root(&format!(
         "sqlite3 {} {} >/dev/null 2>&1 || true",
         shell_quote(&cfg.remote_db_path),
         shell_quote(reset_rollups_sql)
     ));
-    let _ = r.ssh_status("rc-service rustblocker restart >/dev/null 2>&1 || systemctl restart rustblocker >/dev/null 2>&1");
+    if let Err(error) = r.remote_root(
+        "systemctl start rustblocker 2>/dev/null || rc-service rustblocker start 2>/dev/null",
+    ) {
+        r.fail(
+            "dashboard-stats-latency",
+            format!("failed to start service after seeding benchmark rows: {error}"),
+        );
+        return;
+    }
     let mut healthy = false;
     for _ in 0..30 {
         thread::sleep(Duration::from_secs(1));
@@ -923,6 +937,9 @@ fn dashboard_stats_latency(r: &mut Runner, cfg: &SmokeConfig) {
          DELETE FROM stats_resolvers_daily;"
     );
     let cleanup_raw_sql = format!("DELETE FROM query_log WHERE domain LIKE '{prefix}-%';");
+    let _ = r.remote_root(
+        "systemctl stop rustblocker 2>/dev/null || rc-service rustblocker stop 2>/dev/null",
+    );
     let _ = r.remote_root(&format!(
         "sqlite3 {} {} >/dev/null 2>&1 || sqlite3 {} {} >/dev/null 2>&1",
         shell_quote(&cfg.remote_db_path),
@@ -930,7 +947,9 @@ fn dashboard_stats_latency(r: &mut Runner, cfg: &SmokeConfig) {
         shell_quote(&cfg.remote_db_path),
         shell_quote(&cleanup_raw_sql),
     ));
-    let _ = r.ssh_status("rc-service rustblocker restart >/dev/null 2>&1 || systemctl restart rustblocker >/dev/null 2>&1");
+    let _ = r.remote_root(
+        "systemctl start rustblocker 2>/dev/null || rc-service rustblocker start 2>/dev/null",
+    );
     for _ in 0..30 {
         thread::sleep(Duration::from_secs(1));
         if r.curl_code("GET", "/api/health", None).unwrap_or(0) == 200 {
