@@ -104,17 +104,20 @@
     };
 
     async function loadDashboard() {
-        const [blocklist, allowlist, rewrites, upstreams] = await Promise.all([
+        const countsPromise = Promise.all([
             fetchJson(API + '/blocklist?limit=0', 'Blocklist API'),
             fetchJson(API + '/allowlist?limit=0', 'Allowlist API'),
             fetchJson(API + '/rewrites', 'Rewrites API'),
             fetchJson(API + '/upstreams', 'Upstreams API'),
-        ]);
-        updateStatNumber('stat-blocked', blocklist.total);
-        updateStatNumber('stat-allowed', allowlist.total);
-        updateStatNumber('stat-rewrites', rewrites.length);
-        updateStatNumber('stat-upstreams', upstreams.length);
-        await Promise.all([
+        ]).then(([blocklist, allowlist, rewrites, upstreams]) => {
+            updateStatNumber('stat-blocked', blocklist.total);
+            updateStatNumber('stat-allowed', allowlist.total);
+            updateStatNumber('stat-rewrites', rewrites.length);
+            updateStatNumber('stat-upstreams', upstreams.length);
+        });
+        await Promise.allSettled([
+            countsPromise,
+            refreshDashboardConcurrency(),
             refreshDashboardStats(),
             refreshDashboardTrend(),
             refreshHeaderVersion(),
@@ -129,19 +132,22 @@
         } catch {}
     }
 
+    async function refreshDashboardConcurrency() {
+        try {
+            const dnsConcurrency = await fetchJson(API + '/dns/concurrency', 'DNS concurrency API');
+            updateStatNumber('stat-dns-rejected', dnsConcurrency.rejected);
+            updateStatNumber('stat-dns-in-flight', dnsConcurrency.in_flight);
+            updateStatNumber('stat-dns-max-in-flight', dnsConcurrency.max_in_flight);
+        } catch {}
+    }
+
     async function refreshDashboardStats() {
-        const [stats, dnsConcurrency] = await Promise.all([
-            fetchJson(API + '/stats?limit=10', 'Stats API'),
-            fetchJson(API + '/dns/concurrency', 'DNS concurrency API'),
-        ]);
+        const stats = await fetchJson(API + '/stats?limit=10', 'Stats API');
         updateStatNumber('stat-total-queries', stats.total_queries);
         updateStatNumber('stat-q-blocked', stats.blocked);
         updateStatNumber('stat-q-allowed', stats.allowed);
         updateStatNumber('stat-q-rewritten', stats.rewritten);
         updateStatNumber('stat-q-forwarded', stats.forwarded);
-        updateStatNumber('stat-dns-rejected', dnsConcurrency.rejected);
-        updateStatNumber('stat-dns-in-flight', dnsConcurrency.in_flight);
-        updateStatNumber('stat-dns-max-in-flight', dnsConcurrency.max_in_flight);
 
         const clientsDiv = document.getElementById('stats-top-clients');
         clientsDiv.innerHTML = stats.top_clients.length
@@ -1656,15 +1662,33 @@
             disconnectSSE();
         }
     }
+    let dashboardPollGen = 0;
     function startDashboardPoll() {
         stopDashboardPoll();
-        dashboardInterval = setInterval(refreshDashboardStats, 3000);
-        dashboardTrendInterval = setInterval(refreshDashboardTrend, 30000);
+        const gen = ++dashboardPollGen;
+        const scheduleStats = () => {
+            dashboardInterval = setTimeout(async () => {
+                await Promise.allSettled([
+                    refreshDashboardConcurrency(),
+                    refreshDashboardStats(),
+                ]);
+                if (gen === dashboardPollGen) scheduleStats();
+            }, 3000);
+        };
+        const scheduleTrend = () => {
+            dashboardTrendInterval = setTimeout(async () => {
+                await Promise.allSettled([refreshDashboardTrend()]);
+                if (gen === dashboardPollGen) scheduleTrend();
+            }, 30000);
+        };
+        scheduleStats();
+        scheduleTrend();
     }
 
     function stopDashboardPoll() {
-        clearInterval(dashboardInterval);
-        clearInterval(dashboardTrendInterval);
+        dashboardPollGen++;
+        clearTimeout(dashboardInterval);
+        clearTimeout(dashboardTrendInterval);
         dashboardInterval = null;
         dashboardTrendInterval = null;
     }
