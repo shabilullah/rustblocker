@@ -344,7 +344,9 @@ main() {
 
     if [ -n "$INSTALLED_VERSION" ]; then
         info "Currently installed: $INSTALLED_VERSION"
-        if [ "$INSTALLED_VERSION" = "$VERSION" ]; then
+        NORM_INSTALLED="${INSTALLED_VERSION#v}"
+        NORM_VERSION="${VERSION#v}"
+        if [ "$NORM_INSTALLED" = "$NORM_VERSION" ]; then
             info "Already up to date!"
             exit 0
         fi

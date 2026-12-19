@@ -66,10 +66,14 @@ pub async fn check_for_update() -> Result<Option<UpdateInfo>> {
 fn update_from_feed(feed: &str, current: &str, target: &str) -> Result<Option<UpdateInfo>> {
     let current_semver = semver::Version::parse(current).context("parse current version")?;
     let latest = feed
-        .split("<entry>")
+        .split("<entry")
         .skip(1)
-        .filter_map(|entry| xml_text(entry, "title"))
+        .filter_map(|entry| {
+            let content = entry.split_once('>').map(|(_, rest)| rest)?;
+            xml_text(content, "title")
+        })
         .filter_map(|tag| {
+            let tag = decode_xml_entities(tag);
             semver::Version::parse(tag.trim_start_matches('v'))
                 .ok()
                 .filter(|version| version.pre.is_empty())
@@ -94,11 +98,30 @@ fn update_from_feed(feed: &str, current: &str, target: &str) -> Result<Option<Up
 }
 
 fn xml_text<'a>(input: &'a str, tag: &str) -> Option<&'a str> {
-    let start_tag = format!("<{tag}>");
-    let end_tag = format!("</{tag}>");
-    let start = input.find(&start_tag)? + start_tag.len();
-    let end = input[start..].find(&end_tag)? + start;
-    Some(input[start..end].trim())
+    let open = format!("<{tag}");
+    let mut offset = 0;
+    while let Some(rel) = input[offset..].find(&open) {
+        let pos = offset + rel;
+        let after_name = pos + open.len();
+        let next = input.as_bytes().get(after_name).copied();
+        if matches!(next, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')) {
+            let content_start = input[after_name..].find('>')? + after_name + 1;
+            let end_tag = format!("</{tag}>");
+            let end = input[content_start..].find(&end_tag)? + content_start;
+            return Some(input[content_start..end].trim());
+        }
+        offset = after_name;
+    }
+    None
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    input
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 /// Downloads and replaces the current binary. Returns the new version string.
@@ -153,5 +176,15 @@ mod tests {
                 .expect("valid feed")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn release_feed_handles_xml_attributes() {
+        let feed =
+            r#"<feed><entry xml:lang="en"><title type="text">v0.1.21</title></entry></feed>"#;
+        let update = update_from_feed(feed, "0.1.20", "x86_64-unknown-linux-musl")
+            .expect("valid feed")
+            .expect("new release");
+        assert_eq!(update.version, "v0.1.21");
     }
 }
