@@ -107,8 +107,12 @@ impl DomainStore {
             }
 
             // Handle hosts file format: "0.0.0.0 domain" or "127.0.0.1 domain"
-            let domain_part = if line.starts_with("0.0.0.0") || line.starts_with("127.0.0.1") {
-                line.split_whitespace().nth(1).unwrap_or("")
+            let mut parts = line.split_whitespace();
+            let Some(first) = parts.next() else {
+                continue;
+            };
+            let domain_part = if first == "0.0.0.0" || first == "127.0.0.1" {
+                parts.next().unwrap_or("")
             } else {
                 line
             };
@@ -467,9 +471,9 @@ impl RewriteMap {
     }
 }
 
-/// Normalize a domain: lowercase, strip trailing dot.
+/// Normalize a domain: trim whitespace, lowercase, strip trailing dot.
 pub fn normalize_domain(domain: &str) -> String {
-    let d = domain.to_lowercase();
+    let d = domain.trim().to_lowercase();
     if d.ends_with('.') {
         d[..d.len() - 1].to_owned()
     } else {

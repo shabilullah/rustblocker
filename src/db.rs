@@ -78,7 +78,10 @@ pub(crate) async fn lock_source_mutation() -> tokio::sync::MutexGuard<'static, (
 
 pub fn create_pool<P: AsRef<Path>>(db_path: P) -> Result<DbPool, DbError> {
     let path = db_path.as_ref();
-    let manager = SqliteConnectionManager::file(path);
+    // Apply busy_timeout to every pooled connection, not just the first one
+    // checked out by init_schema.
+    let manager = SqliteConnectionManager::file(path)
+        .with_init(|conn| conn.execute_batch("PRAGMA busy_timeout = 5000;"));
     let pool = Pool::new(manager)?;
     {
         let conn = pool.get()?;
@@ -274,21 +277,9 @@ pub async fn import_from_source(pool: &DbPool, table: &str, path: &str) -> Resul
     .map_err(|error| error.to_string())
 }
 
-fn parse_domain_line(line: &str) -> Option<String> {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
-        return None;
-    }
-
-    let domain_part = if line.starts_with("0.0.0.0") || line.starts_with("127.0.0.1") {
-        line.split_whitespace().nth(1).unwrap_or("")
-    } else {
-        line
-    };
-    let normalized = domain_part
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+/// Normalize and validate a domain name (optional leading `*.` wildcard allowed).
+pub fn normalize_and_validate_domain(input: &str) -> Option<String> {
+    let normalized = input.trim().trim_end_matches('.').to_ascii_lowercase();
     let name = normalized.strip_prefix("*.").unwrap_or(&normalized);
     if name.is_empty()
         || name.len() > 253
@@ -303,6 +294,32 @@ fn parse_domain_line(line: &str) -> Option<String> {
         return None;
     }
     Some(normalized)
+}
+
+fn domain_table_name(table: &str) -> Result<&'static str, DbError> {
+    match table {
+        "blocklist_domains" => Ok("blocklist_domains"),
+        "allowlist_domains" => Ok("allowlist_domains"),
+        other => Err(DbError::Sql(rusqlite::Error::InvalidParameterName(
+            format!("invalid domain table: {other}"),
+        ))),
+    }
+}
+
+fn parse_domain_line(line: &str) -> Option<String> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+
+    let mut parts = line.split_whitespace();
+    let first = parts.next()?;
+    let domain_part = if first == "0.0.0.0" || first == "127.0.0.1" {
+        parts.next()?
+    } else {
+        line
+    };
+    normalize_and_validate_domain(domain_part)
 }
 
 fn parse_source_domains(content: &str) -> Result<Vec<String>, String> {
@@ -324,16 +341,22 @@ fn insert_domains_from_content(
     table: &str,
     content: &str,
 ) -> Result<DomainImportResult, DbError> {
-    let sql = format!("INSERT OR IGNORE INTO {} (domain) VALUES (?1)", table);
-    let list_type = match table {
-        "allowlist_domains" => "allowlist",
-        _ => "blocklist",
+    let table = domain_table_name(table)?;
+    let (sql, list_type) = match table {
+        "allowlist_domains" => (
+            "INSERT OR IGNORE INTO allowlist_domains (domain) VALUES (?1)",
+            "allowlist",
+        ),
+        _ => (
+            "INSERT OR IGNORE INTO blocklist_domains (domain) VALUES (?1)",
+            "blocklist",
+        ),
     };
     let mut store = DomainStore::default();
     let mut inserted = 0;
     let tx = conn.transaction()?;
     {
-        let mut insert_domain = tx.prepare(&sql)?;
+        let mut insert_domain = tx.prepare(sql)?;
         let mut insert_manual =
             tx.prepare("INSERT OR IGNORE INTO manual_domains (list_type, domain) VALUES (?1, ?2)")?;
         for line in content.lines() {
@@ -552,9 +575,13 @@ pub struct DbDomain {
 }
 
 pub fn get_domains(pool: &DbPool, table: &str) -> Result<Vec<DbDomain>, DbError> {
+    let table = domain_table_name(table)?;
     let conn = pool.get()?;
-    let sql = format!("SELECT id, domain FROM {} ORDER BY domain", table);
-    let mut stmt = conn.prepare(&sql)?;
+    let sql = match table {
+        "allowlist_domains" => "SELECT id, domain FROM allowlist_domains ORDER BY domain",
+        _ => "SELECT id, domain FROM blocklist_domains ORDER BY domain",
+    };
+    let mut stmt = conn.prepare(sql)?;
     let v = stmt
         .query_map([], |row| {
             Ok(DbDomain {
@@ -567,9 +594,27 @@ pub fn get_domains(pool: &DbPool, table: &str) -> Result<Vec<DbDomain>, DbError>
 }
 
 pub fn count_domains(pool: &DbPool, table: &str) -> Result<i64, DbError> {
+    let table = domain_table_name(table)?;
     let conn = pool.get()?;
-    let sql = format!("SELECT COUNT(*) FROM {}", table);
-    Ok(conn.query_row(&sql, [], |row| row.get(0))?)
+    let sql = match table {
+        "allowlist_domains" => "SELECT COUNT(*) FROM allowlist_domains",
+        _ => "SELECT COUNT(*) FROM blocklist_domains",
+    };
+    Ok(conn.query_row(sql, [], |row| row.get(0))?)
+}
+
+pub fn count_domains_matching(pool: &DbPool, table: &str, search: &str) -> Result<i64, DbError> {
+    if search.is_empty() {
+        return count_domains(pool, table);
+    }
+    let table = domain_table_name(table)?;
+    let conn = pool.get()?;
+    let sql = match table {
+        "allowlist_domains" => "SELECT COUNT(*) FROM allowlist_domains WHERE domain LIKE ?1",
+        _ => "SELECT COUNT(*) FROM blocklist_domains WHERE domain LIKE ?1",
+    };
+    let pattern = format!("%{search}%");
+    Ok(conn.query_row(sql, params![pattern], |row| row.get(0))?)
 }
 
 pub fn search_domains(
@@ -579,13 +624,16 @@ pub fn search_domains(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<DbDomain>, DbError> {
+    let table = domain_table_name(table)?;
     let conn = pool.get()?;
     if search.is_empty() {
-        let sql = format!(
-            "SELECT id, domain FROM {} ORDER BY domain LIMIT ?1 OFFSET ?2",
-            table
-        );
-        let mut stmt = conn.prepare(&sql)?;
+        let sql = match table {
+            "allowlist_domains" => {
+                "SELECT id, domain FROM allowlist_domains ORDER BY domain LIMIT ?1 OFFSET ?2"
+            }
+            _ => "SELECT id, domain FROM blocklist_domains ORDER BY domain LIMIT ?1 OFFSET ?2",
+        };
+        let mut stmt = conn.prepare(sql)?;
         let v = stmt
             .query_map(rusqlite::params![limit, offset], |row| {
                 Ok(DbDomain {
@@ -593,16 +641,19 @@ pub fn search_domains(
                     domain: row.get(1)?,
                 })
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         return Ok(v);
     }
-    let sql = format!(
-        "SELECT id, domain FROM {} WHERE domain LIKE ?1 ORDER BY domain LIMIT ?2 OFFSET ?3",
-        table
-    );
+    let sql = match table {
+        "allowlist_domains" => {
+            "SELECT id, domain FROM allowlist_domains WHERE domain LIKE ?1 ORDER BY domain LIMIT ?2 OFFSET ?3"
+        }
+        _ => {
+            "SELECT id, domain FROM blocklist_domains WHERE domain LIKE ?1 ORDER BY domain LIMIT ?2 OFFSET ?3"
+        }
+    };
     let pattern = format!("%{}%", search);
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare(sql)?;
     let v = stmt
         .query_map(rusqlite::params![pattern, limit, offset], |row| {
             Ok(DbDomain {
@@ -610,27 +661,30 @@ pub fn search_domains(
                 domain: row.get(1)?,
             })
         })?
-        .filter_map(|r| r.ok())
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(v)
 }
 
 pub fn add_domain(pool: &DbPool, table: &str, domain: &str) -> Result<i64, DbError> {
+    let table = domain_table_name(table)?;
     let mut conn = pool.get()?;
-    let normalized = domain.to_lowercase();
+    let normalized = domain.trim().to_lowercase();
     let normalized = normalized.strip_suffix('.').unwrap_or(&normalized);
     let tx = conn.transaction()?;
-    let sql = format!("INSERT OR IGNORE INTO {} (domain) VALUES (?1)", table);
-    tx.execute(&sql, params![normalized])?;
-    let id: i64 = tx.query_row(
-        &format!("SELECT id FROM {} WHERE domain = ?1", table),
-        params![normalized],
-        |row| row.get(0),
-    )?;
-    let list_type = match table {
-        "allowlist_domains" => "allowlist",
-        _ => "blocklist",
+    let (insert_sql, select_sql, list_type) = match table {
+        "allowlist_domains" => (
+            "INSERT OR IGNORE INTO allowlist_domains (domain) VALUES (?1)",
+            "SELECT id FROM allowlist_domains WHERE domain = ?1",
+            "allowlist",
+        ),
+        _ => (
+            "INSERT OR IGNORE INTO blocklist_domains (domain) VALUES (?1)",
+            "SELECT id FROM blocklist_domains WHERE domain = ?1",
+            "blocklist",
+        ),
     };
+    tx.execute(insert_sql, params![normalized])?;
+    let id: i64 = tx.query_row(select_sql, params![normalized], |row| row.get(0))?;
     tx.execute(
         "INSERT OR IGNORE INTO manual_domains (list_type, domain) VALUES (?1, ?2)",
         params![list_type, normalized],
@@ -640,9 +694,13 @@ pub fn add_domain(pool: &DbPool, table: &str, domain: &str) -> Result<i64, DbErr
 }
 
 pub fn get_domain_by_id(pool: &DbPool, table: &str, id: i64) -> Option<DbDomain> {
+    let table = domain_table_name(table).ok()?;
     let conn = pool.get().ok()?;
-    let sql = format!("SELECT id, domain FROM {} WHERE id = ?1", table);
-    conn.query_row(&sql, params![id], |row| {
+    let sql = match table {
+        "allowlist_domains" => "SELECT id, domain FROM allowlist_domains WHERE id = ?1",
+        _ => "SELECT id, domain FROM blocklist_domains WHERE id = ?1",
+    };
+    conn.query_row(sql, params![id], |row| {
         Ok(DbDomain {
             id: row.get(0)?,
             domain: row.get(1)?,
@@ -652,25 +710,36 @@ pub fn get_domain_by_id(pool: &DbPool, table: &str, id: i64) -> Option<DbDomain>
 }
 
 pub fn delete_domain(pool: &DbPool, table: &str, id: i64) -> Result<bool, DbError> {
+    let table = domain_table_name(table)?;
     let conn = pool.get()?;
-    let sql = format!("DELETE FROM {} WHERE id = ?1", table);
-    let rows = conn.execute(&sql, params![id])?;
+    let sql = match table {
+        "allowlist_domains" => "DELETE FROM allowlist_domains WHERE id = ?1",
+        _ => "DELETE FROM blocklist_domains WHERE id = ?1",
+    };
+    let rows = conn.execute(sql, params![id])?;
     Ok(rows > 0)
 }
 
 pub fn delete_domain_by_id(pool: &DbPool, table: &str, id: i64) -> Option<String> {
+    let table = domain_table_name(table).ok()?;
     let conn = pool.get().ok()?;
-    let select_sql = format!("SELECT domain FROM {} WHERE id = ?1", table);
+    let (select_sql, delete_sql, list_type) = match table {
+        "allowlist_domains" => (
+            "SELECT domain FROM allowlist_domains WHERE id = ?1",
+            "DELETE FROM allowlist_domains WHERE id = ?1",
+            "allowlist",
+        ),
+        _ => (
+            "SELECT domain FROM blocklist_domains WHERE id = ?1",
+            "DELETE FROM blocklist_domains WHERE id = ?1",
+            "blocklist",
+        ),
+    };
     let domain: String = conn
-        .query_row(&select_sql, params![id], |row| row.get(0))
+        .query_row(select_sql, params![id], |row| row.get(0))
         .ok()?;
-    let delete_sql = format!("DELETE FROM {} WHERE id = ?1", table);
-    let rows = conn.execute(&delete_sql, params![id]).ok()?;
+    let rows = conn.execute(delete_sql, params![id]).ok()?;
     if rows > 0 {
-        let list_type = match table {
-            "allowlist_domains" => "allowlist",
-            _ => "blocklist",
-        };
         let _ = conn.execute(
             "DELETE FROM manual_domains WHERE list_type = ?1 AND domain = ?2",
             params![list_type, domain],
@@ -744,13 +813,43 @@ pub fn add_rewrite(
     ipv6: Option<&str>,
 ) -> Result<i64, DbError> {
     let conn = pool.get()?;
-    let normalized = domain.to_lowercase();
+    let normalized = domain.trim().to_lowercase();
     let normalized = normalized.strip_suffix('.').unwrap_or(&normalized);
-    conn.execute(
+    let inserted = conn.execute(
         "INSERT OR IGNORE INTO rewrites (domain, ipv4, ipv6) VALUES (?1, ?2, ?3)",
         params![normalized, ipv4, ipv6],
     )?;
+    if inserted == 0 {
+        return conn
+            .query_row(
+                "SELECT id FROM rewrites WHERE domain = ?1",
+                params![normalized],
+                |row| row.get(0),
+            )
+            .map_err(DbError::from);
+    }
     Ok(conn.last_insert_rowid())
+}
+
+/// Insert a new rewrite row; returns `Ok(None)` if the domain already exists.
+pub fn insert_rewrite_unique(
+    pool: &DbPool,
+    domain: &str,
+    ipv4: Option<&str>,
+    ipv6: Option<&str>,
+) -> Result<Option<i64>, DbError> {
+    let conn = pool.get()?;
+    let normalized = domain.trim().to_lowercase();
+    let normalized = normalized.strip_suffix('.').unwrap_or(&normalized);
+    let inserted = conn.execute(
+        "INSERT OR IGNORE INTO rewrites (domain, ipv4, ipv6) VALUES (?1, ?2, ?3)",
+        params![normalized, ipv4, ipv6],
+    )?;
+    if inserted == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(conn.last_insert_rowid()))
+    }
 }
 
 pub fn delete_rewrite(pool: &DbPool, id: i64) -> Result<bool, DbError> {
@@ -829,8 +928,7 @@ pub fn get_sources(pool: &DbPool) -> Result<Vec<DbSource>, DbError> {
                 last_status: row.get(6)?,
             })
         })?
-        .filter_map(|r| r.ok())
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(v)
 }
 
@@ -898,18 +996,19 @@ pub fn delete_source_with_cleanup(pool: &DbPool, id: i64) -> Option<(String, Dom
     }
 
     {
-        let _ = tx.execute_batch(
+        tx.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS tmp_source_old_domains (
                 domain TEXT PRIMARY KEY
             );
             DELETE FROM tmp_source_old_domains;",
-        );
+        )
+        .ok()?;
         {
             let mut stmt = tx
                 .prepare("INSERT OR IGNORE INTO tmp_source_old_domains (domain) VALUES (?1)")
                 .ok()?;
             for domain in &owned {
-                let _ = stmt.execute(params![domain]);
+                stmt.execute(params![domain]).ok()?;
             }
         }
         let prune_sql = match table {
@@ -940,11 +1039,12 @@ pub fn delete_source_with_cleanup(pool: &DbPool, id: i64) -> Option<(String, Dom
                  )"
             }
         };
-        let _ = tx.execute(prune_sql, []);
+        tx.execute(prune_sql, []).ok()?;
     }
     tx.commit().ok()?;
 
-    Some((list_type, load_domain_store_from_conn(&conn, table)))
+    let rebuilt = load_domain_store_from_conn(&conn, table).ok()?;
+    Some((list_type, rebuilt))
 }
 
 pub fn update_source_status(pool: &DbPool, id: i64, status: &str) -> Result<(), DbError> {
@@ -979,8 +1079,7 @@ pub fn get_stale_sources(pool: &DbPool) -> Result<Vec<DbSource>, DbError> {
                 last_status: row.get(6)?,
             })
         })?
-        .filter_map(|r| r.ok())
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(v)
 }
 
@@ -1106,23 +1205,26 @@ fn replace_source_domains(
     tx.commit()
         .map_err(|e| format!("commit source refresh: {e}"))?;
 
-    let rebuilt = load_domain_store_from_conn(&conn, table);
+    let rebuilt = load_domain_store_from_conn(&conn, table)
+        .map_err(|e| format!("rebuild runtime store: {e}"))?;
     Ok((new_list.len(), rebuilt))
 }
-fn load_domain_store_from_conn(conn: &rusqlite::Connection, table: &str) -> DomainStore {
+fn load_domain_store_from_conn(
+    conn: &rusqlite::Connection,
+    table: &str,
+) -> Result<DomainStore, DbError> {
+    let table = domain_table_name(table)?;
     let mut store = DomainStore::default();
     let sql = match table {
         "allowlist_domains" => "SELECT domain FROM allowlist_domains",
         _ => "SELECT domain FROM blocklist_domains",
     };
-    if let Ok(mut stmt) = conn.prepare(sql)
-        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
-    {
-        for domain in rows.flatten() {
-            store.insert(&domain);
-        }
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        store.insert(&row?);
     }
-    store
+    Ok(store)
 }
 
 /// Refresh a single source: fetch URL, replace that source's domain set, prune
@@ -1229,8 +1331,7 @@ pub fn sync_manifest(pool: &DbPool) -> Result<std::collections::HashMap<String, 
                 let v: String = row.get(1)?;
                 Ok(format!("{}={}", k, v))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let mut h = Sha256::new();
         for p in &pairs {
             h.update(p.as_bytes());
@@ -1249,8 +1350,7 @@ pub fn sync_manifest(pool: &DbPool) -> Result<std::collections::HashMap<String, 
                 let p: i64 = row.get(1)?;
                 Ok(format!("{}:{}", a, p))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let mut h = Sha256::new();
         for r in &rows {
             h.update(r.as_bytes());
@@ -1274,8 +1374,7 @@ pub fn sync_manifest(pool: &DbPool) -> Result<std::collections::HashMap<String, 
                     v6.as_deref().unwrap_or("")
                 ))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let mut h = Sha256::new();
         for r in &rows {
             h.update(r.as_bytes());
@@ -1297,8 +1396,7 @@ pub fn sync_manifest(pool: &DbPool) -> Result<std::collections::HashMap<String, 
                 let ih: i64 = row.get(3)?;
                 Ok(format!("{}|{}|{}|{}", url, lt, en, ih))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let mut h = Sha256::new();
         for r in &rows {
             h.update(r.as_bytes());
@@ -1313,8 +1411,7 @@ pub fn sync_manifest(pool: &DbPool) -> Result<std::collections::HashMap<String, 
         let mut stmt = conn.prepare("SELECT domain FROM blocklist_domains ORDER BY domain")?;
         let v: Vec<String> = stmt
             .query_map([], |row| row.get::<_, String>(0))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         for d in &v {
             h.update(d.as_bytes());
             h.update(b"\n");
@@ -1328,8 +1425,7 @@ pub fn sync_manifest(pool: &DbPool) -> Result<std::collections::HashMap<String, 
         let mut stmt = conn.prepare("SELECT domain FROM allowlist_domains ORDER BY domain")?;
         let v: Vec<String> = stmt
             .query_map([], |row| row.get::<_, String>(0))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         for d in &v {
             h.update(d.as_bytes());
             h.update(b"\n");
@@ -1772,5 +1868,70 @@ mod tests {
             )
             .unwrap();
         assert!(get_settings(&settings).is_err());
+    }
+
+    #[test]
+    fn every_pooled_connection_has_busy_timeout() {
+        let pool = test_pool();
+        let c1 = pool.get().unwrap();
+        let c2 = pool.get().unwrap();
+        let t1: i64 = c1
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        let t2: i64 = c2
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(t1, 5000);
+        assert_eq!(t2, 5000);
+    }
+
+    #[test]
+    fn parse_domain_line_requires_whitespace_after_hosts_ip() {
+        assert_eq!(
+            parse_domain_line("0.0.0.0 ads.example.com").as_deref(),
+            Some("ads.example.com")
+        );
+        assert_eq!(
+            parse_domain_line("127.0.0.1\ttracker.example.com").as_deref(),
+            Some("tracker.example.com")
+        );
+        assert_eq!(
+            parse_domain_line("0.0.0.0.example.com").as_deref(),
+            Some("0.0.0.0.example.com")
+        );
+        assert_eq!(normalize_and_validate_domain("invalid domain"), None);
+        assert_eq!(
+            normalize_and_validate_domain("  *.Sub.Example.COM.  ").as_deref(),
+            Some("*.sub.example.com")
+        );
+    }
+
+    #[test]
+    fn load_domain_store_propagates_corrupt_row_error() {
+        let pool = test_pool();
+        let conn = pool.get().unwrap();
+        conn.execute("INSERT INTO blocklist_domains (domain) VALUES (X'80')", [])
+            .unwrap();
+        assert!(load_domain_store_from_conn(&conn, "blocklist_domains").is_err());
+    }
+
+    #[test]
+    fn count_domains_matching_filters_by_search() {
+        let pool = test_pool();
+        add_domain(&pool, "blocklist_domains", "alpha.example.com").unwrap();
+        add_domain(&pool, "blocklist_domains", "beta.example.com").unwrap();
+        add_domain(&pool, "blocklist_domains", "gamma.other.test").unwrap();
+        assert_eq!(
+            count_domains_matching(&pool, "blocklist_domains", "").unwrap(),
+            3
+        );
+        assert_eq!(
+            count_domains_matching(&pool, "blocklist_domains", "example.com").unwrap(),
+            2
+        );
+        assert_eq!(
+            count_domains_matching(&pool, "blocklist_domains", "nope").unwrap(),
+            0
+        );
     }
 }

@@ -236,10 +236,14 @@ async fn request_certificate(
     if !check_acl(&req, &acl) {
         return HttpResponse::Forbidden().json(serde_json::json!({"error": "access denied"}));
     }
-    // Get Cloudflare API token from settings
-    let api_token = match db::get_setting(&pool, "cloudflare_api_token") {
-        Some(token) if !token.is_empty() => token,
-        _ => {
+    let api_token = match db_blocking({
+        let pool = pool.get_ref().clone();
+        move || Ok(db::get_setting(&pool, "cloudflare_api_token"))
+    })
+    .await
+    {
+        Ok(Some(token)) if !token.is_empty() => token,
+        Ok(_) => {
             activity_log.error(
                 "cert",
                 "Request Certificate",
@@ -249,22 +253,33 @@ async fn request_certificate(
                 "error": "Cloudflare API token not configured"
             }));
         }
+        Err(error) => return error.into_response(),
     };
 
-    // Get ACME email from settings
-    let acme_email = match db::get_setting(&pool, "acme_email") {
-        Some(email) if !email.is_empty() => email,
-        _ => {
+    let acme_email = match db_blocking({
+        let pool = pool.get_ref().clone();
+        move || Ok(db::get_setting(&pool, "acme_email"))
+    })
+    .await
+    {
+        Ok(Some(email)) if !email.is_empty() => email,
+        Ok(_) => {
             activity_log.error("cert", "Request Certificate", "ACME email not configured");
             return HttpResponse::BadRequest().json(serde_json::json!({
                 "error": "ACME email not configured"
             }));
         }
+        Err(error) => return error.into_response(),
     };
 
-    // Get directory URL (default to production)
-    let directory_url = db::get_setting(&pool, "acme_directory_url")
-        .unwrap_or_else(|| "https://acme-v02.api.letsencrypt.org/directory".to_string());
+    let directory_url = db_blocking({
+        let pool = pool.get_ref().clone();
+        move || Ok(db::get_setting(&pool, "acme_directory_url"))
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| "https://acme-v02.api.letsencrypt.org/directory".to_string());
 
     let domain = body.domain.clone();
     let domain_for_response = domain.clone();
@@ -290,7 +305,7 @@ async fn request_certificate(
     tokio::spawn(async move {
         let log_ref: &ActivityLog = &log_clone;
         // Clear any stale error from previous attempts
-        if let Err(e) = db::set_setting(&pool_clone, "acme_error", "") {
+        if let Err(e) = persist_setting_warn(&pool_clone, "acme_error", "").await {
             tracing::warn!("db set_setting failed: {e}");
         }
         match request_certificate_impl(
@@ -306,7 +321,7 @@ async fn request_certificate(
         .await
         {
             Ok(_) => {
-                if let Err(e) = db::set_setting(&pool_clone, "acme_error", "") {
+                if let Err(e) = persist_setting_warn(&pool_clone, "acme_error", "").await {
                     tracing::warn!("db set_setting failed: {e}");
                 }
                 log_clone.success(
@@ -323,7 +338,7 @@ async fn request_certificate(
             }
             Err(e) => {
                 let msg = format!("{}", e);
-                if let Err(e) = db::set_setting(&pool_clone, "acme_error", &msg) {
+                if let Err(e) = persist_setting_warn(&pool_clone, "acme_error", &msg).await {
                     tracing::warn!("db set_setting failed: {e}");
                 }
                 log_clone.error(
@@ -353,9 +368,14 @@ async fn renew_certificate(
         return HttpResponse::Forbidden().json(serde_json::json!({"error": "access denied"}));
     }
 
-    let api_token = match db::get_setting(&pool, "cloudflare_api_token") {
-        Some(token) if !token.is_empty() => token,
-        _ => {
+    let api_token = match db_blocking({
+        let pool = pool.get_ref().clone();
+        move || Ok(db::get_setting(&pool, "cloudflare_api_token"))
+    })
+    .await
+    {
+        Ok(Some(token)) if !token.is_empty() => token,
+        Ok(_) => {
             activity_log.error(
                 "renew",
                 "Force Renewal",
@@ -365,20 +385,33 @@ async fn renew_certificate(
                 "error": "Cloudflare API token not configured"
             }));
         }
+        Err(error) => return error.into_response(),
     };
 
-    let acme_email = match db::get_setting(&pool, "acme_email") {
-        Some(email) if !email.is_empty() => email,
-        _ => {
+    let acme_email = match db_blocking({
+        let pool = pool.get_ref().clone();
+        move || Ok(db::get_setting(&pool, "acme_email"))
+    })
+    .await
+    {
+        Ok(Some(email)) if !email.is_empty() => email,
+        Ok(_) => {
             activity_log.error("renew", "Force Renewal", "ACME email not configured");
             return HttpResponse::BadRequest().json(serde_json::json!({
                 "error": "ACME email not configured"
             }));
         }
+        Err(error) => return error.into_response(),
     };
 
-    let directory_url = db::get_setting(&pool, "acme_directory_url")
-        .unwrap_or_else(|| "https://acme-v02.api.letsencrypt.org/directory".to_string());
+    let directory_url = db_blocking({
+        let pool = pool.get_ref().clone();
+        move || Ok(db::get_setting(&pool, "acme_directory_url"))
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| "https://acme-v02.api.letsencrypt.org/directory".to_string());
 
     let domain = body.domain.clone();
     let domain_for_response = domain.clone();
@@ -404,7 +437,7 @@ async fn renew_certificate(
     tokio::spawn(async move {
         let log_ref: &ActivityLog = &log_clone;
         // Clear any stale error from previous attempts
-        if let Err(e) = db::set_setting(&pool_clone, "acme_error", "") {
+        if let Err(e) = persist_setting_warn(&pool_clone, "acme_error", "").await {
             tracing::warn!("db set_setting failed: {e}");
         }
         match request_certificate_impl(
@@ -420,7 +453,7 @@ async fn renew_certificate(
         .await
         {
             Ok(_) => {
-                if let Err(e) = db::set_setting(&pool_clone, "acme_error", "") {
+                if let Err(e) = persist_setting_warn(&pool_clone, "acme_error", "").await {
                     tracing::warn!("db set_setting failed: {e}");
                 }
                 log_clone.success(
@@ -440,7 +473,7 @@ async fn renew_certificate(
             }
             Err(e) => {
                 let msg = format!("{}", e);
-                if let Err(e) = db::set_setting(&pool_clone, "acme_error", &msg) {
+                if let Err(e) = persist_setting_warn(&pool_clone, "acme_error", &msg).await {
                     tracing::warn!("db set_setting failed: {e}");
                 }
                 log_clone.error(&op_id_for_spawn, "Force Renewal", &format!("Failed: {}", e));
@@ -483,8 +516,21 @@ async fn request_certificate_impl(
 
     let expires_at = parse_certificate_expiry(&certificate)?;
 
-    db::store_certificate(pool, domain, &private_key, &certificate, expires_at)
-        .map_err(|e| anyhow::anyhow!("Database error: {}", e))?;
+    let pool_for_store = pool.clone();
+    let domain_for_store = domain.to_string();
+    tokio::task::spawn_blocking(move || {
+        db::store_certificate(
+            &pool_for_store,
+            &domain_for_store,
+            &private_key,
+            &certificate,
+            expires_at,
+        )
+        .map_err(|e| format!("Database error: {e}"))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("database task failed: {e}"))?
+    .map_err(|e| anyhow::anyhow!(e))?;
 
     Ok(())
 }
@@ -503,6 +549,18 @@ fn parse_certificate_expiry(cert_pem: &[u8]) -> anyhow::Result<i64> {
     Ok(not_after)
 }
 
+async fn persist_setting_warn(pool: &DbPool, key: &str, value: &str) -> Result<(), String> {
+    let pool = pool.clone();
+    let key = key.to_string();
+    let value = value.to_string();
+    db_blocking(move || db::set_setting(&pool, &key, &value))
+        .await
+        .map_err(|e| match e {
+            DbRequestError::Task(err) => err.to_string(),
+            DbRequestError::Database(err) => err.to_string(),
+        })
+}
+
 async fn certificate_status(
     pool: web::Data<DbPool>,
     req: HttpRequest,
@@ -512,9 +570,20 @@ async fn certificate_status(
         return HttpResponse::Forbidden().json(serde_json::json!({"error": "access denied"}));
     }
 
-    // Get domain from settings
-    let domain = db::get_setting(&pool, "domain");
-    let acme_error = db::get_setting(&pool, "acme_error").unwrap_or_default();
+    let pool_for_status = pool.get_ref().clone();
+    let (domain, acme_error, cert_status) = match db_blocking(move || {
+        let domain = db::get_setting(&pool_for_status, "domain");
+        let acme_error = db::get_setting(&pool_for_status, "acme_error").unwrap_or_default();
+        let cert_status = domain
+            .as_deref()
+            .and_then(|d| db::get_certificate_status(&pool_for_status, d));
+        Ok((domain, acme_error, cert_status))
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => return error.into_response(),
+    };
 
     let renewal_policy = serde_json::json!({
         "auto_renewal_threshold_days": crate::renewal::AUTO_RENEWAL_THRESHOLD_DAYS,
@@ -522,7 +591,7 @@ async fn certificate_status(
     });
 
     match domain {
-        Some(domain) => match db::get_certificate_status(&pool, &domain) {
+        Some(_) => match cert_status {
             Some(mut status) => {
                 let has_certificate = status
                     .get("has_certificate")
@@ -731,6 +800,50 @@ async fn update_setting(
     } else {
         None
     };
+    let parsed_sinkhole_v4 = if body.key == "sinkhole_ipv4" {
+        match body.value.parse::<Ipv4Addr>() {
+            Ok(ip) => Some(ip),
+            Err(_) => {
+                return HttpResponse::BadRequest()
+                    .json(serde_json::json!({"error": "invalid sinkhole_ipv4"}));
+            }
+        }
+    } else {
+        None
+    };
+    let parsed_sinkhole_v6 = if body.key == "sinkhole_ipv6" {
+        match body.value.parse::<Ipv6Addr>() {
+            Ok(ip) => Some(ip),
+            Err(_) => {
+                return HttpResponse::BadRequest()
+                    .json(serde_json::json!({"error": "invalid sinkhole_ipv6"}));
+            }
+        }
+    } else {
+        None
+    };
+    let parsed_timeout_secs = if body.key == "upstream_timeout_secs" {
+        match body.value.parse::<u64>() {
+            Ok(secs) if secs >= 1 => Some(secs),
+            _ => {
+                return HttpResponse::BadRequest()
+                    .json(serde_json::json!({"error": "upstream_timeout_secs must be >= 1"}));
+            }
+        }
+    } else {
+        None
+    };
+    let parsed_retention_days = if body.key == "stats_retention_days" {
+        match body.value.parse::<u64>() {
+            Ok(days) => Some(days),
+            Err(_) => {
+                return HttpResponse::BadRequest()
+                    .json(serde_json::json!({"error": "invalid stats_retention_days"}));
+            }
+        }
+    } else {
+        None
+    };
 
     let restart_pending = body.key == "listen_address" || body.key == "listen_port";
     if restart_pending {
@@ -761,33 +874,16 @@ async fn update_setting(
         *block_response_mode.write() = mode;
     } else if let Some(ms) = hedge_delay {
         forwarder.write().set_hedge_delay_ms(ms);
-    } else {
-        match body.key.as_str() {
-            "sinkhole_ipv4" => {
-                if let Ok(ip) = body.value.parse::<Ipv4Addr>() {
-                    *sinkhole_ipv4.write() = ip;
-                }
-            }
-            "sinkhole_ipv6" => {
-                if let Ok(ip) = body.value.parse::<Ipv6Addr>() {
-                    *sinkhole_ipv6.write() = ip;
-                }
-            }
-            "upstream_timeout_secs" => {
-                if let Ok(secs) = body.value.parse::<u64>() {
-                    forwarder.write().set_timeout(secs);
-                }
-            }
-            "stats_retention_days" => {
-                if let Ok(days) = body.value.parse::<u64>() {
-                    query_log.set_retention(days);
-                }
-            }
-            "allowed_networks" => {
-                *acl.write() = parsed_acl.expect("allowed_networks parsed before persistence");
-            }
-            _ => {}
-        }
+    } else if let Some(ip) = parsed_sinkhole_v4 {
+        *sinkhole_ipv4.write() = ip;
+    } else if let Some(ip) = parsed_sinkhole_v6 {
+        *sinkhole_ipv6.write() = ip;
+    } else if let Some(secs) = parsed_timeout_secs {
+        forwarder.write().set_timeout(secs);
+    } else if let Some(days) = parsed_retention_days {
+        query_log.set_retention(days);
+    } else if let Some(new_acl) = parsed_acl {
+        *acl.write() = new_acl;
     }
 
     activity_log.info(
@@ -816,7 +912,11 @@ async fn get_upstreams(
     if !check_acl(&req, &acl) {
         return HttpResponse::Forbidden().json(serde_json::json!({"error": "access denied"}));
     }
-    let upstreams = db::get_upstreams(&pool).unwrap_or_default();
+    let pool = pool.get_ref().clone();
+    let upstreams = match db_blocking(move || db::get_upstreams(&pool)).await {
+        Ok(upstreams) => upstreams,
+        Err(error) => return error.into_response(),
+    };
     HttpResponse::Ok().json(upstreams)
 }
 async fn add_upstream(
@@ -829,18 +929,22 @@ async fn add_upstream(
     if !check_acl(&req, &acl) {
         return HttpResponse::Forbidden().json(serde_json::json!({"error": "access denied"}));
     }
-    let pool_for_add = pool.get_ref().clone();
-    let address = body.address.clone();
+    let address = body.address.trim().to_string();
+    if address.parse::<std::net::IpAddr>().is_err() {
+        return HttpResponse::BadRequest()
+            .json(serde_json::json!({"error": "invalid upstream IP address"}));
+    }
     let port = body.port.unwrap_or(53);
     if port == 0 {
         return HttpResponse::BadRequest()
             .json(serde_json::json!({"error": "port must be between 1 and 65535"}));
     }
+    let pool_for_add = pool.get_ref().clone();
     let id = match db_blocking(move || db::add_upstream(&pool_for_add, &address, port)).await {
         Ok(id) => id,
         Err(error) => return error.into_response(),
     };
-    reload_forwarder(pool.get_ref(), &forwarder);
+    reload_forwarder_async(pool.get_ref(), &forwarder).await;
     HttpResponse::Created().json(serde_json::json!({"id": id}))
 }
 
@@ -855,38 +959,56 @@ async fn delete_upstream(
         return HttpResponse::Forbidden().json(serde_json::json!({"error": "access denied"}));
     }
     let id = path.into_inner();
-    let ok = db::delete_upstream(&pool, id).unwrap_or_default();
+    let pool_for_del = pool.get_ref().clone();
+    let ok = match db_blocking(move || db::delete_upstream(&pool_for_del, id)).await {
+        Ok(ok) => ok,
+        Err(error) => return error.into_response(),
+    };
     if ok {
-        reload_forwarder(&pool, &forwarder);
+        reload_forwarder_async(pool.get_ref(), &forwarder).await;
         HttpResponse::Ok().json(serde_json::json!({"ok": true}))
     } else {
         HttpResponse::NotFound().json(serde_json::json!({"error": "not found"}))
     }
 }
 
-fn reload_forwarder(pool: &DbPool, forwarder: &Arc<RwLock<ParallelForwarder>>) {
-    let db_upstreams = db::get_upstreams(pool).unwrap_or_default();
-    let upstreams: Vec<UpstreamConfig> = db_upstreams
-        .iter()
-        .map(|u| UpstreamConfig {
-            address: u.address.clone(),
-            port: Some(u.port),
-        })
-        .collect();
-    let timeout_secs: u64 = db::get_setting(pool, "upstream_timeout_secs")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(5);
-    let strategy = db::get_setting(pool, "forward_strategy")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_default();
-    let hedge_delay_ms = db::get_setting(pool, "adaptive_hedge_delay_ms")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(crate::forwarder::DEFAULT_HEDGE_DELAY_MS);
-    if let Err(e) = forwarder
-        .write()
-        .reload(&upstreams, timeout_secs, strategy, hedge_delay_ms)
-    {
-        warn!("Failed to reload forwarder: {}", e);
+async fn reload_forwarder_async(pool: &DbPool, forwarder: &Arc<RwLock<ParallelForwarder>>) {
+    let pool = pool.clone();
+    let snapshot = db_blocking(move || {
+        let db_upstreams = db::get_upstreams(&pool)?;
+        let upstreams: Vec<UpstreamConfig> = db_upstreams
+            .iter()
+            .map(|u| UpstreamConfig {
+                address: u.address.clone(),
+                port: Some(u.port),
+            })
+            .collect();
+        let timeout_secs: u64 = db::get_setting(&pool, "upstream_timeout_secs")
+            .and_then(|s| s.parse().ok())
+            .filter(|&secs| secs >= 1)
+            .unwrap_or(5);
+        let strategy = db::get_setting(&pool, "forward_strategy")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_default();
+        let hedge_delay_ms = db::get_setting(&pool, "adaptive_hedge_delay_ms")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(crate::forwarder::DEFAULT_HEDGE_DELAY_MS);
+        Ok((upstreams, timeout_secs, strategy, hedge_delay_ms))
+    })
+    .await;
+    match snapshot {
+        Ok((upstreams, timeout_secs, strategy, hedge_delay_ms)) => {
+            if let Err(e) =
+                forwarder
+                    .write()
+                    .reload(&upstreams, timeout_secs, strategy, hedge_delay_ms)
+            {
+                warn!("Failed to reload forwarder: {}", e);
+            }
+        }
+        Err(_) => {
+            warn!("Failed to load forwarder config from database");
+        }
     }
 }
 
@@ -907,7 +1029,7 @@ async fn get_blocklist(
     let search = search.to_string();
     let pool = pool.get_ref().clone();
     let (total, domains) = match db_blocking(move || {
-        let total = db::count_domains(&pool, "blocklist_domains")?;
+        let total = db::count_domains_matching(&pool, "blocklist_domains", &search)?;
         let domains = db::search_domains(&pool, "blocklist_domains", &search, limit, offset)?;
         Ok((total, domains))
     })
@@ -932,14 +1054,20 @@ async fn add_blocklist_domain(
     if !check_acl(&req, &acl) {
         return HttpResponse::Forbidden().json(serde_json::json!({"error": "access denied"}));
     }
+    let Some(domain) = db::normalize_and_validate_domain(&body.domain) else {
+        return HttpResponse::BadRequest()
+            .json(serde_json::json!({"error": "invalid domain name"}));
+    };
     let _mutation_guard = db::lock_source_mutation().await;
     let pool = pool.get_ref().clone();
-    let domain = body.domain.clone();
-    let id = match db_blocking(move || db::add_domain(&pool, "blocklist_domains", &domain)).await {
+    let domain_for_db = domain.clone();
+    let id = match db_blocking(move || db::add_domain(&pool, "blocklist_domains", &domain_for_db))
+        .await
+    {
         Ok(id) => id,
         Err(error) => return error.into_response(),
     };
-    insert_domain(&mut blocklist.write(), &body.domain);
+    insert_domain(&mut blocklist.write(), &domain);
     HttpResponse::Created().json(serde_json::json!({"id": id}))
 }
 
@@ -1027,7 +1155,7 @@ async fn get_allowlist(
     let search = search.to_string();
     let pool = pool.get_ref().clone();
     let (total, domains) = match db_blocking(move || {
-        let total = db::count_domains(&pool, "allowlist_domains")?;
+        let total = db::count_domains_matching(&pool, "allowlist_domains", &search)?;
         let domains = db::search_domains(&pool, "allowlist_domains", &search, limit, offset)?;
         Ok((total, domains))
     })
@@ -1052,14 +1180,20 @@ async fn add_allowlist_domain(
     if !check_acl(&req, &acl) {
         return HttpResponse::Forbidden().json(serde_json::json!({"error": "access denied"}));
     }
+    let Some(domain) = db::normalize_and_validate_domain(&body.domain) else {
+        return HttpResponse::BadRequest()
+            .json(serde_json::json!({"error": "invalid domain name"}));
+    };
     let _mutation_guard = db::lock_source_mutation().await;
     let pool = pool.get_ref().clone();
-    let domain = body.domain.clone();
-    let id = match db_blocking(move || db::add_domain(&pool, "allowlist_domains", &domain)).await {
+    let domain_for_db = domain.clone();
+    let id = match db_blocking(move || db::add_domain(&pool, "allowlist_domains", &domain_for_db))
+        .await
+    {
         Ok(id) => id,
         Err(error) => return error.into_response(),
     };
-    insert_domain(&mut allowlist.write(), &body.domain);
+    insert_domain(&mut allowlist.write(), &domain);
     HttpResponse::Created().json(serde_json::json!({"id": id}))
 }
 
@@ -1140,7 +1274,11 @@ async fn get_rewrites(
     if !check_acl(&req, &acl) {
         return HttpResponse::Forbidden().json(serde_json::json!({"error": "access denied"}));
     }
-    let rewrites = db::get_rewrites(&pool).unwrap_or_default();
+    let pool = pool.get_ref().clone();
+    let rewrites = match db_blocking(move || db::get_rewrites(&pool)).await {
+        Ok(rewrites) => rewrites,
+        Err(error) => return error.into_response(),
+    };
     HttpResponse::Ok().json(rewrites)
 }
 
@@ -1154,23 +1292,60 @@ async fn add_rewrite(
     if !check_acl(&req, &acl) {
         return HttpResponse::Forbidden().json(serde_json::json!({"error": "access denied"}));
     }
+    let Some(domain) = db::normalize_and_validate_domain(&body.domain) else {
+        return HttpResponse::BadRequest()
+            .json(serde_json::json!({"error": "invalid domain name"}));
+    };
+    let ipv4 = body
+        .ipv4
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let ipv6 = body
+        .ipv6
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if ipv4.is_none() && ipv6.is_none() {
+        return HttpResponse::BadRequest()
+            .json(serde_json::json!({"error": "at least one of ipv4 or ipv6 is required"}));
+    }
+    if let Some(ip) = ipv4.as_deref()
+        && ip.parse::<Ipv4Addr>().is_err()
+    {
+        return HttpResponse::BadRequest().json(serde_json::json!({"error": "invalid ipv4"}));
+    }
+    if let Some(ip) = ipv6.as_deref()
+        && ip.parse::<Ipv6Addr>().is_err()
+    {
+        return HttpResponse::BadRequest().json(serde_json::json!({"error": "invalid ipv6"}));
+    }
     let pool = pool.get_ref().clone();
-    let domain = body.domain.clone();
-    let ipv4 = body.ipv4.clone();
-    let ipv6 = body.ipv6.clone();
+    let domain_for_db = domain.clone();
+    let ipv4_for_db = ipv4.clone();
+    let ipv6_for_db = ipv6.clone();
     let id = match db_blocking(move || {
-        db::add_rewrite(&pool, &domain, ipv4.as_deref(), ipv6.as_deref())
+        db::insert_rewrite_unique(
+            &pool,
+            &domain_for_db,
+            ipv4_for_db.as_deref(),
+            ipv6_for_db.as_deref(),
+        )
     })
     .await
     {
-        Ok(id) => id,
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            return HttpResponse::Conflict()
+                .json(serde_json::json!({"error": "rewrite already exists for domain"}));
+        }
         Err(error) => return error.into_response(),
     };
-    rewrites.write().insert(crate::config::RewriteRule {
-        domain: body.domain.clone(),
-        ipv4: body.ipv4.clone(),
-        ipv6: body.ipv6.clone(),
-    });
+    rewrites
+        .write()
+        .insert(crate::config::RewriteRule { domain, ipv4, ipv6 });
     HttpResponse::Created().json(serde_json::json!({"id": id}))
 }
 
@@ -1235,10 +1410,23 @@ async fn add_source(
     if !check_acl(&req, &acl) {
         return HttpResponse::Forbidden().json(serde_json::json!({"error": "access denied"}));
     }
+    let url = body.url.trim().to_string();
+    if !db::is_http_source_url(&url) {
+        return HttpResponse::BadRequest()
+            .json(serde_json::json!({"error": "source URL must start with http:// or https://"}));
+    }
     let list_type = body.list_type.as_deref().unwrap_or("blocklist");
+    if !matches!(list_type, "blocklist" | "allowlist") {
+        return HttpResponse::BadRequest()
+            .json(serde_json::json!({"error": "list_type must be blocklist or allowlist"}));
+    }
     let interval = body.update_interval_hours.unwrap_or(24);
+    if interval < 1 {
+        return HttpResponse::BadRequest()
+            .json(serde_json::json!({"error": "update_interval_hours must be >= 1"}));
+    }
     let pool_for_add = pool.get_ref().clone();
-    let url_for_add = body.url.clone();
+    let url_for_add = url.clone();
     let list_type_for_add = list_type.to_string();
     let id = match db_blocking(move || {
         db::add_source(&pool_for_add, &url_for_add, &list_type_for_add, interval)
@@ -1251,7 +1439,7 @@ async fn add_source(
 
     let source = db::DbSource {
         id,
-        url: body.url.clone(),
+        url,
         list_type: list_type.to_string(),
         enabled: true,
         update_interval_hours: interval,
@@ -1845,17 +2033,27 @@ async fn get_sync_config(
     if !check_acl(&req, &acl) {
         return HttpResponse::Forbidden().json(serde_json::json!({"error": "access denied"}));
     }
-    // Return config but never expose the stored password — just whether it is set.
-    let master_url = db::get_setting(&pool, "sync_master").unwrap_or_default();
-    let enabled: bool = db::get_setting(&pool, "sync_enabled")
-        .map(|v| v == "true")
-        .unwrap_or(false);
-    let interval_secs: u64 = db::get_setting(&pool, "sync_interval_secs")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30);
-    let password_set = db::get_setting(&pool, "sync_password")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false);
+    let pool = pool.get_ref().clone();
+    let (enabled, master_url, password_set, interval_secs) = match db_blocking(move || {
+        // Return config but never expose the stored password — just whether it is set.
+        let master_url = db::get_setting(&pool, "sync_master").unwrap_or_default();
+        let enabled: bool = db::get_setting(&pool, "sync_enabled")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        let interval_secs: u64 = db::get_setting(&pool, "sync_interval_secs")
+            .and_then(|v| v.parse().ok())
+            .filter(|&secs| secs >= 1)
+            .unwrap_or(30);
+        let password_set = db::get_setting(&pool, "sync_password")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        Ok((enabled, master_url, password_set, interval_secs))
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => return error.into_response(),
+    };
     HttpResponse::Ok().json(serde_json::json!({
         "enabled": enabled,
         "master_url": master_url,
@@ -1873,24 +2071,32 @@ async fn put_sync_config(
     if !check_acl(&req, &acl) {
         return HttpResponse::Forbidden().json(serde_json::json!({"error": "access denied"}));
     }
-    if let Err(e) = db::set_setting(
-        &pool,
-        "sync_enabled",
-        if body.enabled { "true" } else { "false" },
-    ) {
-        tracing::warn!("db set_setting failed: {e}");
+    if body.interval_secs < 1 {
+        return HttpResponse::BadRequest()
+            .json(serde_json::json!({"error": "interval_secs must be >= 1"}));
     }
-    if let Err(e) = db::set_setting(&pool, "sync_master", &body.master_url) {
-        tracing::warn!("db set_setting failed: {e}");
-    }
-    if let Err(e) = db::set_setting(&pool, "sync_interval_secs", &body.interval_secs.to_string()) {
-        tracing::warn!("db set_setting failed: {e}");
-    }
-    // Only update password if a non-empty value was sent (empty = keep existing).
-    if !body.password.is_empty()
-        && let Err(e) = db::set_setting(&pool, "sync_password", &body.password)
+    let pool = pool.get_ref().clone();
+    let enabled = body.enabled;
+    let master_url = body.master_url.trim().to_string();
+    let interval_secs = body.interval_secs.to_string();
+    let password = body.password.clone();
+    if let Err(error) = db_blocking(move || {
+        db::set_setting(
+            &pool,
+            "sync_enabled",
+            if enabled { "true" } else { "false" },
+        )?;
+        db::set_setting(&pool, "sync_master", &master_url)?;
+        db::set_setting(&pool, "sync_interval_secs", &interval_secs)?;
+        // Only update password if a non-empty value was sent (empty = keep existing).
+        if !password.is_empty() {
+            db::set_setting(&pool, "sync_password", &password)?;
+        }
+        Ok(())
+    })
+    .await
     {
-        tracing::warn!("db set_setting failed: {e}");
+        return error.into_response();
     }
     HttpResponse::Ok().json(serde_json::json!({"ok": true, "restart_required": true}))
 }
@@ -1969,13 +2175,17 @@ async fn verify_sync_connection(
     // Resolve password: use provided value or fall back to saved sync_password.
     let pw = match &body.password {
         Some(p) if !p.is_empty() => p.clone(),
-        _ => match db::get_setting(&pool, "sync_password") {
-            Some(saved) if !saved.is_empty() => saved,
-            _ => {
-                return HttpResponse::Ok()
-                    .json(serde_json::json!({"ok": false, "error": "No password provided"}));
+        _ => {
+            let pool = pool.get_ref().clone();
+            match db_blocking(move || Ok(db::get_setting(&pool, "sync_password"))).await {
+                Ok(Some(saved)) if !saved.is_empty() => saved,
+                Ok(_) => {
+                    return HttpResponse::Ok()
+                        .json(serde_json::json!({"ok": false, "error": "No password provided"}));
+                }
+                Err(error) => return error.into_response(),
             }
-        },
+        }
     };
 
     let login_url = format!("{}/api/auth/login", master_url);
@@ -2298,6 +2508,167 @@ mod tests {
             .to_request();
         let resp = actix_web::test::call_service(&app, req).await;
         assert_eq!(resp.status(), actix_web::http::StatusCode::FORBIDDEN);
+
+        drop(app);
+        drop(pool);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[actix_web::test]
+    async fn api_validation_rejects_bad_inputs_and_duplicate_rewrites() {
+        let db_path = std::env::temp_dir().join(format!(
+            "rb-api-validation-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool = crate::db::create_pool(&db_path).unwrap();
+        crate::db::seed_defaults(&pool).unwrap();
+        let acl = Arc::new(RwLock::new(Acl::default()));
+        let blocklist = BlocklistStore(Arc::new(RwLock::new(DomainStore::default())));
+        let allowlist = crate::lists::AllowlistStore(Arc::new(RwLock::new(DomainStore::default())));
+        let rewrites = Arc::new(RwLock::new(crate::lists::RewriteMap::default()));
+        let forwarder = Arc::new(RwLock::new(
+            crate::forwarder::ParallelForwarder::new(&[], 5).unwrap(),
+        ));
+        let query_log = crate::stats::QueryLog::new(
+            pool.clone(),
+            Arc::new(std::sync::atomic::AtomicU64::new(30)),
+        )
+        .0;
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(actix_web::web::Data::new(pool.clone()))
+                .app_data(actix_web::web::Data::new(acl))
+                .app_data(actix_web::web::Data::new(blocklist))
+                .app_data(actix_web::web::Data::new(allowlist))
+                .app_data(actix_web::web::Data::new(rewrites.clone()))
+                .app_data(actix_web::web::Data::new(forwarder))
+                .app_data(actix_web::web::Data::new(
+                    crate::activity::ActivityLog::new(),
+                ))
+                .app_data(actix_web::web::Data::new(Arc::new(RwLock::new(
+                    std::net::Ipv4Addr::UNSPECIFIED,
+                ))))
+                .app_data(actix_web::web::Data::new(Arc::new(RwLock::new(
+                    std::net::Ipv6Addr::UNSPECIFIED,
+                ))))
+                .app_data(actix_web::web::Data::new(Arc::new(RwLock::new(
+                    crate::handler::BlockResponseMode::NxDomain,
+                ))))
+                .app_data(actix_web::web::Data::from(query_log))
+                .route(
+                    "/api/settings",
+                    actix_web::web::put().to(super::update_setting),
+                )
+                .route(
+                    "/api/upstreams",
+                    actix_web::web::post().to(super::add_upstream),
+                )
+                .route(
+                    "/api/rewrites",
+                    actix_web::web::post().to(super::add_rewrite),
+                )
+                .route(
+                    "/api/blocklist",
+                    actix_web::web::post().to(super::add_blocklist_domain),
+                )
+                .route("/api/sources", actix_web::web::post().to(super::add_source)),
+        )
+        .await;
+
+        let bad_upstream = actix_web::test::TestRequest::post()
+            .uri("/api/upstreams")
+            .peer_addr("127.0.0.1:12345".parse().unwrap())
+            .set_json(serde_json::json!({"address": "not-an-ip", "port": 53}))
+            .to_request();
+        assert_eq!(
+            actix_web::test::call_service(&app, bad_upstream)
+                .await
+                .status(),
+            actix_web::http::StatusCode::BAD_REQUEST
+        );
+
+        let bad_timeout = actix_web::test::TestRequest::put()
+            .uri("/api/settings")
+            .peer_addr("127.0.0.1:12345".parse().unwrap())
+            .set_json(serde_json::json!({"key": "upstream_timeout_secs", "value": "0"}))
+            .to_request();
+        assert_eq!(
+            actix_web::test::call_service(&app, bad_timeout)
+                .await
+                .status(),
+            actix_web::http::StatusCode::BAD_REQUEST
+        );
+
+        let bad_domain = actix_web::test::TestRequest::post()
+            .uri("/api/blocklist")
+            .peer_addr("127.0.0.1:12345".parse().unwrap())
+            .set_json(serde_json::json!({"domain": "bad domain"}))
+            .to_request();
+        assert_eq!(
+            actix_web::test::call_service(&app, bad_domain)
+                .await
+                .status(),
+            actix_web::http::StatusCode::BAD_REQUEST
+        );
+
+        let bad_source = actix_web::test::TestRequest::post()
+            .uri("/api/sources")
+            .peer_addr("127.0.0.1:12345".parse().unwrap())
+            .set_json(serde_json::json!({"url": "/etc/passwd", "list_type": "blocklist"}))
+            .to_request();
+        assert_eq!(
+            actix_web::test::call_service(&app, bad_source)
+                .await
+                .status(),
+            actix_web::http::StatusCode::BAD_REQUEST
+        );
+
+        let bad_source_type = actix_web::test::TestRequest::post()
+            .uri("/api/sources")
+            .peer_addr("127.0.0.1:12345".parse().unwrap())
+            .set_json(serde_json::json!({"url": "http://127.0.0.1:1/list", "list_type": "other"}))
+            .to_request();
+        assert_eq!(
+            actix_web::test::call_service(&app, bad_source_type)
+                .await
+                .status(),
+            actix_web::http::StatusCode::BAD_REQUEST
+        );
+
+        let ok_rewrite = actix_web::test::TestRequest::post()
+            .uri("/api/rewrites")
+            .peer_addr("127.0.0.1:12345".parse().unwrap())
+            .set_json(serde_json::json!({"domain": "dup.example.com", "ipv4": "192.0.2.1"}))
+            .to_request();
+        assert_eq!(
+            actix_web::test::call_service(&app, ok_rewrite)
+                .await
+                .status(),
+            actix_web::http::StatusCode::CREATED
+        );
+
+        let dup_rewrite = actix_web::test::TestRequest::post()
+            .uri("/api/rewrites")
+            .peer_addr("127.0.0.1:12345".parse().unwrap())
+            .set_json(serde_json::json!({"domain": "dup.example.com", "ipv4": "192.0.2.2"}))
+            .to_request();
+        assert_eq!(
+            actix_web::test::call_service(&app, dup_rewrite)
+                .await
+                .status(),
+            actix_web::http::StatusCode::CONFLICT
+        );
+        assert_eq!(
+            rewrites
+                .read()
+                .lookup("dup.example.com")
+                .and_then(|r| r.ipv4),
+            Some("192.0.2.1".parse().unwrap())
+        );
 
         drop(app);
         drop(pool);

@@ -237,9 +237,11 @@ async fn run_server(cli: Cli) -> Result<()> {
     let dns_port = cli.dns_port.unwrap_or(db_dns_port);
     let web_port = cli.web_port.unwrap_or_else(|| dns_port.saturating_add(1));
 
-    let listen_addr: SocketAddr = format!("{}:{}", listen_address, dns_port)
+    let listen_ip: std::net::IpAddr = listen_address
+        .trim()
         .parse()
         .context("Invalid listen address")?;
+    let listen_addr = SocketAddr::new(listen_ip, dns_port);
 
     // Load ACL from database
     let allowed_networks = get_setting_string(&settings, "allowed_networks");
@@ -290,7 +292,7 @@ async fn run_server(cli: Cli) -> Result<()> {
         .parse()
         .unwrap_or(30);
     let retention = Arc::new(AtomicU64::new(retention_days));
-    let (query_log, _log_handle) = QueryLog::new(pool.clone(), retention);
+    let (query_log, log_handle) = QueryLog::new(pool.clone(), retention);
 
     let sinkhole_ipv4_str = get_setting_string(&settings, "sinkhole_ipv4");
     let sinkhole_ipv6_str = get_setting_string(&settings, "sinkhole_ipv6");
@@ -343,7 +345,7 @@ async fn run_server(cli: Cli) -> Result<()> {
     info!("DNS listening on TCP {}", listen_addr);
     server.register_listener(tcp_listener, Duration::from_secs(5), 8192);
 
-    let web_addr: SocketAddr = format!("{}:{}", listen_address, web_port).parse()?;
+    let web_addr = SocketAddr::new(listen_ip, web_port);
 
     let pool_data = actix_web::web::Data::new(pool.clone());
     let blocklist_data = actix_web::web::Data::new(blocklist.clone());
@@ -513,6 +515,7 @@ async fn run_server(cli: Cli) -> Result<()> {
     };
 
     let web_handle = web_server.run();
+    let web_server_handle = web_handle.handle();
     if !cli.force_http && has_https_config {
         info!(
             "Web UI listening on http://{} and https://{}:{}",
@@ -609,7 +612,8 @@ async fn run_server(cli: Cli) -> Result<()> {
         let interval_secs = cli
             .sync_interval
             .or_else(|| db::get_setting(&pool, "sync_interval_secs").and_then(|v| v.parse().ok()))
-            .unwrap_or(30);
+            .unwrap_or(30)
+            .max(1);
 
         if !master_url.is_empty() && (enabled || cli_had_sync_master) {
             if password.is_empty() {
@@ -648,11 +652,17 @@ async fn run_server(cli: Cli) -> Result<()> {
             if let Err(e) = result {
                 warn!("DNS server error: {}", e);
             }
+            web_server_handle.stop(true).await;
         }
         _ = tokio::signal::ctrl_c() => {
             info!("Shutting down...");
+            web_server_handle.stop(true).await;
         }
     }
+
+    drop(server);
+    drop(query_log);
+    let _ = tokio::time::timeout(Duration::from_secs(2), log_handle).await;
 
     Ok(())
 }
