@@ -20,6 +20,7 @@ pub fn run(r: &mut Runner) -> Result<(), String> {
     password_generation(r, &cfg);
     block_response_modes(r, &cfg);
     persistence_failure_guards(r, &cfg);
+    security_and_validation_guards(r, &cfg);
     bulk_import_failure_rollback(r, &cfg);
     startup_policy_read_failure(r, &cfg);
     query_log_prune(r, &cfg);
@@ -261,6 +262,114 @@ fn block_response_modes(r: &mut Runner, cfg: &SmokeConfig) {
         r.fail(
             "block-response-restore",
             format!("failed to restore block_response_mode (HTTP {restore_code})"),
+        );
+    }
+}
+
+fn security_and_validation_guards(r: &mut Runner, cfg: &SmokeConfig) {
+    let disallowed_setting = r
+        .curl_code(
+            "PUT",
+            "/api/settings",
+            Some(json!({ "key": "admin_password_hash", "value": "blocked" })),
+        )
+        .unwrap_or(0);
+    let masked_token = r
+        .curl_code(
+            "PUT",
+            "/api/settings",
+            Some(json!({ "key": "cloudflare_api_token", "value": "***masked***" })),
+        )
+        .unwrap_or(0);
+    let bad_timeout = r
+        .curl_code(
+            "PUT",
+            "/api/settings",
+            Some(json!({ "key": "upstream_timeout_secs", "value": "0" })),
+        )
+        .unwrap_or(0);
+    let local_source = r
+        .curl_code(
+            "POST",
+            "/api/sources",
+            Some(json!({ "url": "/etc/passwd", "list_type": "blocklist" })),
+        )
+        .unwrap_or(0);
+    let bad_source_type = r
+        .curl_code(
+            "POST",
+            "/api/sources",
+            Some(json!({ "url": "http://127.0.0.1:1/list.txt", "list_type": "other" })),
+        )
+        .unwrap_or(0);
+    let bad_upstream = r
+        .curl_code(
+            "POST",
+            "/api/upstreams",
+            Some(json!({ "address": "not-an-ip", "port": 53 })),
+        )
+        .unwrap_or(0);
+    let bad_domain = r
+        .curl_code(
+            "POST",
+            "/api/blocklist",
+            Some(json!({ "domain": "invalid domain" })),
+        )
+        .unwrap_or(0);
+    let dup_domain = format!("{}-dup-rw.rustblocker.test", cfg.run_tag);
+    let rw_first = r.curl_json(
+        "POST",
+        "/api/rewrites",
+        Some(json!({ "domain": dup_domain, "ipv4": "192.0.2.10" })),
+    );
+    let rw_id = rw_first.as_ref().ok().and_then(json_id);
+    let rw_dup = r
+        .curl_code(
+            "POST",
+            "/api/rewrites",
+            Some(json!({ "domain": dup_domain, "ipv4": "192.0.2.11" })),
+        )
+        .unwrap_or(0);
+    if let Some(id) = rw_id {
+        let _ = r.curl_code("DELETE", &format!("/api/rewrites/{id}"), None);
+    }
+    let missing_search = r
+        .curl_json(
+            "GET",
+            &format!("/api/blocklist?search=no-such-domain-{}", cfg.run_tag),
+            None,
+        )
+        .unwrap_or(Value::Null);
+    let filtered_total = json_u64_key(&missing_search, "total").unwrap_or(999);
+    let app_js = r
+        .curl_body("GET", "/app.js", None)
+        .map(|resp| resp.body)
+        .unwrap_or_default();
+    let has_escape = app_js.contains("function escapeHtml(");
+
+    if disallowed_setting == 400
+        && masked_token == 400
+        && bad_timeout == 400
+        && local_source == 400
+        && bad_source_type == 400
+        && bad_upstream == 400
+        && bad_domain == 400
+        && rw_id.is_some()
+        && rw_dup == 409
+        && filtered_total == 0
+        && has_escape
+    {
+        r.ok(
+            "security-and-validation-guards",
+            "settings allowlist, HTTP(S)-only source URLs, input validation, duplicate rewrite 409, filtered search total, and UI escapeHtml verified",
+        );
+    } else {
+        r.fail(
+            "security-and-validation-guards",
+            format!(
+                "disallowed_setting={disallowed_setting} masked_token={masked_token} bad_timeout={bad_timeout} local_source={local_source} bad_source_type={bad_source_type} bad_upstream={bad_upstream} bad_domain={bad_domain} rw_id={} rw_dup={rw_dup} filtered_total={filtered_total} has_escape={has_escape}",
+                opt_id(rw_id)
+            ),
         );
     }
 }
