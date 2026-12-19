@@ -20,7 +20,9 @@ pub fn spawn_renewal_task(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval =
-            tokio::time::interval(Duration::from_secs(renewal_interval_hours * 3600));
+            tokio::time::interval(Duration::from_secs(renewal_interval_hours.max(1) * 3600));
+        // Startup already checked expiring certs; wait one interval before polling again.
+        interval.tick().await;
 
         loop {
             interval.tick().await;
@@ -30,7 +32,12 @@ pub fn spawn_renewal_task(
             match check_and_renew_certificates(&pool, renewal_threshold_days).await {
                 Ok(renewed) => {
                     if renewed > 0 {
-                        info!("Successfully renewed {} certificate(s)", renewed);
+                        info!(
+                            "Successfully renewed {} certificate(s); restarting to reload TLS",
+                            renewed
+                        );
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        std::process::exit(0);
                     } else {
                         info!("No certificates need renewal");
                     }
@@ -87,23 +94,33 @@ async fn check_and_renew_certificates(pool: &DbPool, threshold_days: i64) -> Res
 /// Attempt to renew a certificate for a specific domain.
 async fn renew_certificate_for_domain(pool: &DbPool, domain: &str) -> Result<()> {
     // Get required settings from database
-    let (cloudflare_token, acme_email, directory_url, wildcard) = tokio::task::spawn_blocking({
-        let pool = pool.clone();
-        move || {
-            let cloudflare_token = db::get_setting(&pool, "cloudflare_api_token")
-                .context("Cloudflare API token not configured")?;
-            let acme_email =
-                db::get_setting(&pool, "acme_email").context("ACME email not configured")?;
-            let directory_url = db::get_setting(&pool, "acme_directory_url")
-                .unwrap_or_else(|| "https://acme-v02.api.letsencrypt.org/directory".to_string());
-            let wildcard = db::get_setting(&pool, "wildcard_cert")
-                .map(|v| v == "true")
-                .unwrap_or(false);
-            Ok::<_, anyhow::Error>((cloudflare_token, acme_email, directory_url, wildcard))
-        }
-    })
-    .await
-    .context("task failed")??;
+    let (cloudflare_token, acme_email, directory_url, wildcard, saved_creds) =
+        tokio::task::spawn_blocking({
+            let pool = pool.clone();
+            move || {
+                let cloudflare_token = db::get_setting(&pool, "cloudflare_api_token")
+                    .context("Cloudflare API token not configured")?;
+                let acme_email =
+                    db::get_setting(&pool, "acme_email").context("ACME email not configured")?;
+                let directory_url =
+                    db::get_setting(&pool, "acme_directory_url").unwrap_or_else(|| {
+                        "https://acme-v02.api.letsencrypt.org/directory".to_string()
+                    });
+                let wildcard = db::get_setting(&pool, "wildcard_cert")
+                    .map(|v| v == "true")
+                    .unwrap_or(false);
+                let saved_creds = db::get_setting(&pool, "acme_account_credentials");
+                Ok::<_, anyhow::Error>((
+                    cloudflare_token,
+                    acme_email,
+                    directory_url,
+                    wildcard,
+                    saved_creds,
+                ))
+            }
+        })
+        .await
+        .context("task failed")??;
 
     // Create Cloudflare client
     let cloudflare = Arc::new(CloudflareClient::new(cloudflare_token)?);
@@ -113,16 +130,26 @@ async fn renew_certificate_for_domain(pool: &DbPool, domain: &str) -> Result<()>
 
     // Request new certificate
     info!("Ordering new certificate for: {}", domain);
-    let (private_key, certificate) = acme.renew_certificate(domain, wildcard, None, "").await?;
+    let order = acme
+        .renew_certificate(domain, wildcard, saved_creds.as_deref(), None, "")
+        .await?;
 
     // Parse certificate to get expiry
-    let expires_at = parse_certificate_expiry(&certificate)?;
+    let expires_at = parse_certificate_expiry(&order.cert_chain_pem)?;
 
-    // Store in database
+    // Store certificate (and any freshly created account credentials) in database
     tokio::task::spawn_blocking({
         let pool = pool.clone();
         let domain = domain.to_string();
+        let private_key = order.private_key_pem;
+        let certificate = order.cert_chain_pem;
+        let new_creds = order.new_account_credentials_json;
         move || {
+            if let Some(creds_json) = new_creds
+                && let Err(e) = db::set_setting(&pool, "acme_account_credentials", &creds_json)
+            {
+                warn!("Failed to persist ACME account credentials: {}", e);
+            }
             db::store_certificate(&pool, &domain, &private_key, &certificate, expires_at)
                 .map_err(|e| format!("Database error: {}", e))
         }

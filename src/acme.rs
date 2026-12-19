@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use instant_acme::{
-    Account, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt, NewAccount, NewOrder,
-    OrderStatus,
+    Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt,
+    NewAccount, NewOrder, OrderStatus,
 };
 use std::sync::Arc;
 use tracing::{info, warn};
@@ -16,6 +16,25 @@ pub struct AcmeManager {
     cloudflare: Arc<CloudflareClient>,
 }
 
+/// Output of an ACME order, including any freshly created account credentials
+/// that the caller should persist for subsequent renewals.
+pub struct AcmeOrderResult {
+    pub private_key_pem: Vec<u8>,
+    pub cert_chain_pem: Vec<u8>,
+    pub new_account_credentials_json: Option<String>,
+}
+
+fn resolve_directory_url(configured: &str) -> String {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("production") {
+        LetsEncrypt::Production.url().to_string()
+    } else if trimmed.eq_ignore_ascii_case("staging") {
+        LetsEncrypt::Staging.url().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 impl AcmeManager {
     /// Create a new ACME manager.
     pub fn new(directory_url: String, email: String, cloudflare: Arc<CloudflareClient>) -> Self {
@@ -26,45 +45,41 @@ impl AcmeManager {
         }
     }
 
-    /// Order and obtain a certificate for the given domain.
-    /// Returns (private_key_pem, cert_chain_pem).
-    ///
-    /// `log` is optional: pass `Some` for user-facing progress (API requests),
-    /// `None` for background tasks (auto-renewal).
-    /// `op_id` groups all entries for this operation in the activity stream.
+    /// Order and obtain a certificate for the given domain, reusing saved ACME
+    /// account credentials when available and cleaning up DNS-01 TXT records
+    /// before returning so a subsequent process restart cannot drop cleanup.
     pub async fn order_certificate(
         &self,
         domain: &str,
         wildcard: bool,
+        saved_credentials_json: Option<&str>,
         log: Option<&ActivityLog>,
         op_id: &str,
-    ) -> Result<(Vec<u8>, Vec<u8>)> {
+    ) -> Result<AcmeOrderResult> {
         info!("Starting ACME certificate order for: {}", domain);
         let op = "Request Certificate";
         emit(log, op_id, op, &format!("Starting order for: {}", domain));
 
-        let url = if self.directory_url.contains("staging") {
-            LetsEncrypt::Staging.url()
+        let url = resolve_directory_url(&self.directory_url);
+
+        let (account, new_account_credentials_json) = if let Some(json) = saved_credentials_json {
+            match serde_json::from_str::<AccountCredentials>(json) {
+                Ok(creds) => {
+                    emit(log, op_id, op, "Loading saved ACME account...");
+                    let account = Account::builder()?
+                        .from_credentials(creds)
+                        .await
+                        .context("failed to load saved ACME account")?;
+                    (account, None)
+                }
+                Err(e) => {
+                    warn!("Ignoring unreadable saved ACME credentials: {}", e);
+                    create_account(&url, &self.email, log, op_id, op).await?
+                }
+            }
         } else {
-            LetsEncrypt::Production.url()
+            create_account(&url, &self.email, log, op_id, op).await?
         };
-
-        emit(log, op_id, op, "Creating ACME account...");
-        let (account, _credentials) = Account::builder()?
-            .create(
-                &NewAccount {
-                    contact: &[&format!("mailto:{}", self.email)],
-                    terms_of_service_agreed: true,
-                    only_return_existing: false,
-                },
-                url.to_owned(),
-                None,
-            )
-            .await
-            .context("failed to create ACME account")?;
-
-        info!("ACME account created");
-        emit(log, op_id, op, "ACME account created");
 
         let identifiers = if wildcard {
             vec![
@@ -101,6 +116,7 @@ impl AcmeManager {
             &format!("Received {} authorization(s)", identifiers.len()),
         );
 
+        let mut created_records: Vec<(String, String, String)> = Vec::new();
         let mut authorizations = order.authorizations();
         while let Some(result) = authorizations.next().await {
             let mut authz = result?;
@@ -110,6 +126,7 @@ impl AcmeManager {
             }
 
             if authz.status != AuthorizationStatus::Pending {
+                cleanup_txt_records(&self.cloudflare, &created_records).await;
                 anyhow::bail!(
                     "unexpected authorization status for {}: {:?}",
                     authz.identifier(),
@@ -117,10 +134,18 @@ impl AcmeManager {
                 );
             }
 
-            let mut challenge = authz
+            let mut challenge = match authz
                 .challenge(ChallengeType::Dns01)
-                .context("no DNS-01 challenge found")?;
+                .context("no DNS-01 challenge found")
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    cleanup_txt_records(&self.cloudflare, &created_records).await;
+                    return Err(e);
+                }
+            };
             let Identifier::Dns(domain_name) = challenge.identifier().identifier else {
+                cleanup_txt_records(&self.cloudflare, &created_records).await;
                 anyhow::bail!("DNS-01 challenge returned non-DNS identifier");
             };
             info!(
@@ -140,7 +165,13 @@ impl AcmeManager {
             let dns_value = challenge.key_authorization().dns_value();
             let record_name = format!("_acme-challenge.{}", domain_name);
 
-            let zone_id = self.cloudflare.find_zone_id(domain_name).await?;
+            let zone_id = match self.cloudflare.find_zone_id(domain_name).await {
+                Ok(id) => id,
+                Err(e) => {
+                    cleanup_txt_records(&self.cloudflare, &created_records).await;
+                    return Err(e);
+                }
+            };
             info!("Creating TXT record: {} = {}", record_name, dns_value);
             emit(
                 log,
@@ -149,10 +180,18 @@ impl AcmeManager {
                 &format!("Creating TXT record: {} via Cloudflare API", record_name),
             );
 
-            let record_id = self
+            let record_id = match self
                 .cloudflare
                 .create_txt_record(&zone_id, &record_name, &dns_value)
-                .await?;
+                .await
+            {
+                Ok(id) => id,
+                Err(e) => {
+                    cleanup_txt_records(&self.cloudflare, &created_records).await;
+                    return Err(e);
+                }
+            };
+            created_records.push((zone_id, record_id, record_name));
 
             emit(
                 log,
@@ -170,10 +209,14 @@ impl AcmeManager {
                 op,
                 "Notifying Let's Encrypt to validate challenge...",
             );
-            challenge
+            if let Err(e) = challenge
                 .set_ready()
                 .await
-                .context("failed to set challenge ready")?;
+                .context("failed to set challenge ready")
+            {
+                cleanup_txt_records(&self.cloudflare, &created_records).await;
+                return Err(e);
+            }
 
             info!("Challenge set ready, waiting for validation");
             emit(
@@ -182,53 +225,44 @@ impl AcmeManager {
                 op,
                 "Challenge ready; waiting for Let's Encrypt to verify DNS...",
             );
-
-            let cloudflare_clone = self.cloudflare.clone();
-            let zone_id_clone = zone_id.clone();
-            let record_id_clone = record_id.clone();
-            let record_name_clone = record_name.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(tokio::time::Duration::from_secs(60)).await;
-                if let Err(e) = cloudflare_clone
-                    .delete_txt_record(&zone_id_clone, &record_id_clone)
-                    .await
-                {
-                    warn!("Failed to clean up TXT record {}: {}", record_name_clone, e);
-                } else {
-                    info!("Cleaned up TXT record: {}", record_name_clone);
-                }
-            });
         }
 
         info!("Polling for order to become ready");
         emit(log, op_id, op, "Polling for order to become ready...");
         let mut attempts = 0;
-        loop {
+        let poll_result = loop {
             tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
-            let state = order.refresh().await?;
+            let state = match order.refresh().await {
+                Ok(state) => state,
+                Err(e) => break Err(e.into()),
+            };
 
             match state.status {
                 OrderStatus::Ready => {
                     info!("Order is ready for finalization");
                     emit(log, op_id, op, "Order validated! Generating CSR...");
-                    break;
+                    break Ok(());
                 }
                 OrderStatus::Invalid => {
                     emit(log, op_id, op, "Order became invalid!");
-                    anyhow::bail!("order became invalid");
+                    break Err(anyhow::anyhow!("order became invalid"));
                 }
                 OrderStatus::Pending | OrderStatus::Processing => {
                     attempts += 1;
                     if attempts > 30 {
                         emit(log, op_id, op, "Timeout waiting for order validation (90s)");
-                        anyhow::bail!("timeout waiting for order to become ready");
+                        break Err(anyhow::anyhow!("timeout waiting for order to become ready"));
                     }
                 }
                 OrderStatus::Valid => {
-                    anyhow::bail!("order became valid before finalization");
+                    break Err(anyhow::anyhow!("order became valid before finalization"));
                 }
             }
-        }
+        };
+        // Clean up challenge TXT records synchronously so a restart immediately
+        // after issuance never leaks stale records in Cloudflare.
+        cleanup_txt_records(&self.cloudflare, &created_records).await;
+        poll_result?;
 
         info!("Finalizing order");
 
@@ -272,10 +306,11 @@ impl AcmeManager {
         info!("Certificate issued successfully");
         emit_success(log, op_id, op, "Certificate issued successfully!");
 
-        Ok((
-            key_pair.serialize_pem().into_bytes(),
-            cert_chain.into_bytes(),
-        ))
+        Ok(AcmeOrderResult {
+            private_key_pem: key_pair.serialize_pem().into_bytes(),
+            cert_chain_pem: cert_chain.into_bytes(),
+            new_account_credentials_json,
+        })
     }
 
     /// Renew an existing certificate (same as ordering a new one).
@@ -283,9 +318,10 @@ impl AcmeManager {
         &self,
         domain: &str,
         wildcard: bool,
+        saved_credentials_json: Option<&str>,
         log: Option<&ActivityLog>,
         op_id: &str,
-    ) -> Result<(Vec<u8>, Vec<u8>)> {
+    ) -> Result<AcmeOrderResult> {
         info!("Renewing certificate for: {}", domain);
         emit(
             log,
@@ -293,7 +329,49 @@ impl AcmeManager {
             "Force Renewal",
             &format!("Renewing certificate for: {}", domain),
         );
-        self.order_certificate(domain, wildcard, log, op_id).await
+        self.order_certificate(domain, wildcard, saved_credentials_json, log, op_id)
+            .await
+    }
+}
+
+async fn create_account(
+    url: &str,
+    email: &str,
+    log: Option<&ActivityLog>,
+    op_id: &str,
+    op: &str,
+) -> Result<(Account, Option<String>)> {
+    emit(log, op_id, op, "Creating ACME account...");
+    let (account, credentials) = Account::builder()?
+        .create(
+            &NewAccount {
+                contact: &[&format!("mailto:{email}")],
+                terms_of_service_agreed: true,
+                only_return_existing: false,
+            },
+            url.to_owned(),
+            None,
+        )
+        .await
+        .context("failed to create ACME account")?;
+    let creds_json = serde_json::to_string(&credentials)
+        .map_err(|e| warn!("Failed to serialize ACME credentials: {}", e))
+        .ok();
+    info!("ACME account created");
+    emit(log, op_id, op, "ACME account created");
+    Ok((account, creds_json))
+}
+
+async fn cleanup_txt_records(
+    cloudflare: &CloudflareClient,
+    created_records: &[(String, String, String)],
+) {
+    for (zone_id, record_id, record_name) in created_records {
+        if let Err(e) = cloudflare.delete_txt_record(zone_id, record_id).await {
+            warn!("Failed to clean up TXT record {}: {}", record_name, e);
+        } else {
+            info!("Cleaned up TXT record: {}", record_name);
+        }
     }
 }
 
@@ -306,5 +384,20 @@ fn emit(log: Option<&ActivityLog>, op_id: &str, op: &str, message: &str) {
 fn emit_success(log: Option<&ActivityLog>, op_id: &str, op: &str, message: &str) {
     if let Some(l) = log {
         l.success(op_id, op, message);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_directory_url_preserves_custom_endpoints() {
+        assert_eq!(resolve_directory_url(""), LetsEncrypt::Production.url());
+        assert_eq!(resolve_directory_url("staging"), LetsEncrypt::Staging.url());
+        assert_eq!(
+            resolve_directory_url("https://acme.example.com/directory"),
+            "https://acme.example.com/directory"
+        );
     }
 }

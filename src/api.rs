@@ -512,13 +512,32 @@ async fn request_certificate_impl(
         cloudflare,
     );
 
-    let (private_key, certificate) = acme.order_certificate(domain, wildcard, log, op_id).await?;
+    let saved_creds = db_blocking({
+        let pool = pool.clone();
+        move || Ok(db::get_setting(&pool, "acme_account_credentials"))
+    })
+    .await
+    .ok()
+    .flatten();
 
-    let expires_at = parse_certificate_expiry(&certificate)?;
+    let order = acme
+        .order_certificate(domain, wildcard, saved_creds.as_deref(), log, op_id)
+        .await?;
+
+    let expires_at = parse_certificate_expiry(&order.cert_chain_pem)?;
 
     let pool_for_store = pool.clone();
     let domain_for_store = domain.to_string();
+    let private_key = order.private_key_pem;
+    let certificate = order.cert_chain_pem;
+    let new_creds = order.new_account_credentials_json;
     tokio::task::spawn_blocking(move || {
+        if let Some(creds_json) = new_creds
+            && let Err(e) =
+                db::set_setting(&pool_for_store, "acme_account_credentials", &creds_json)
+        {
+            tracing::warn!("Failed to persist ACME account credentials: {e}");
+        }
         db::store_certificate(
             &pool_for_store,
             &domain_for_store,

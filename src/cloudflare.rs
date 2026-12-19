@@ -54,46 +54,40 @@ impl CloudflareClient {
         Ok(Self { api_token, client })
     }
 
-    /// Find the zone ID for a given domain.
-    /// Extracts the base domain (e.g., "example.com" from "dns.example.com").
+    /// Find the zone ID for a given domain by walking parent suffixes so
+    /// multi-part public suffixes like `co.uk` or `com.au` resolve cleanly.
     pub async fn find_zone_id(&self, domain: &str) -> Result<String> {
-        // Extract base domain: "dns.example.com" -> "example.com"
-        let parts: Vec<&str> = domain.split('.').collect();
-        let base_domain = if parts.len() > 2 {
-            parts[parts.len() - 2..].join(".")
-        } else {
-            domain.to_string()
-        };
+        for candidate in zone_candidates(domain) {
+            let url = format!(
+                "https://api.cloudflare.com/client/v4/zones?name={}",
+                encode_query_value(&candidate)
+            );
 
-        let url = format!(
-            "https://api.cloudflare.com/client/v4/zones?name={}",
-            base_domain
-        );
+            let response = self
+                .client
+                .get(&url)
+                .header("Authorization", format!("Bearer {}", self.api_token))
+                .send()
+                .await
+                .context("failed to query Cloudflare zones")?;
 
-        let response = self
-            .client
-            .get(&url)
-            .header("Authorization", format!("Bearer {}", self.api_token))
-            .send()
-            .await
-            .context("failed to query Cloudflare zones")?;
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            if !status.is_success() {
+                anyhow::bail!("Cloudflare API error ({}): {}", status, body);
+            }
 
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        if !status.is_success() {
-            anyhow::bail!("Cloudflare API error ({}): {}", status, body);
+            let zone_list: ZoneListResponse =
+                serde_json::from_str(&body).context("failed to parse zone list response")?;
+
+            if !zone_list.success {
+                anyhow::bail!("Cloudflare zone lookup failed (success=false): {body}");
+            }
+            if let Some(zone) = zone_list.result.first() {
+                return Ok(zone.id.clone());
+            }
         }
-
-        let zone_list: ZoneListResponse =
-            serde_json::from_str(&body).context("failed to parse zone list response")?;
-
-        if !zone_list.success {
-            anyhow::bail!("Cloudflare zone lookup failed (success=false): {body}");
-        }
-        match zone_list.result.first() {
-            Some(zone) => Ok(zone.id.clone()),
-            None => anyhow::bail!("zone not found for domain: {}", domain),
-        }
+        anyhow::bail!("zone not found for domain: {}", domain)
     }
 
     /// Create a TXT record for ACME DNS-01 challenge.
@@ -174,5 +168,57 @@ impl CloudflareClient {
         }
 
         Ok(())
+    }
+}
+
+fn zone_candidates(domain: &str) -> Vec<String> {
+    let trimmed = domain.trim().trim_end_matches('.');
+    let labels: Vec<&str> = trimmed.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() <= 2 {
+        return if trimmed.is_empty() {
+            vec![]
+        } else {
+            vec![trimmed.to_string()]
+        };
+    }
+    (0..=labels.len() - 2)
+        .map(|start| labels[start..].join("."))
+        .collect()
+}
+
+fn encode_query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{byte:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zone_candidates_walk_parent_suffixes_for_multipart_tlds() {
+        assert_eq!(
+            zone_candidates("dns.home.example.co.uk."),
+            vec![
+                "dns.home.example.co.uk",
+                "home.example.co.uk",
+                "example.co.uk",
+                "co.uk"
+            ]
+        );
+        assert_eq!(zone_candidates("example.com"), vec!["example.com"]);
+    }
+
+    #[test]
+    fn encode_query_value_escapes_special_characters() {
+        assert_eq!(encode_query_value("a.b&c=1"), "a.b%26c%3D1");
     }
 }
