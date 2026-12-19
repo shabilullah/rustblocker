@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hickory_proto::rr::RecordType;
 use serde::Serialize;
@@ -49,7 +51,6 @@ pub struct StatsSummary {
     pub rewritten: u64,
     pub forwarded: u64,
     pub top_clients: Vec<ClientCount>,
-    pub top_domains: Vec<DomainCount>,
     pub top_blocked_domains: Vec<DomainCount>,
     pub upstream_stats: Vec<UpstreamStats>,
 }
@@ -278,6 +279,97 @@ impl QueryLog {
         Self::flush_entries_with_prune(pool, entries, retention_days, true);
     }
 
+    /// Backfill rollup tables from `query_log` when upgrading an existing DB
+    /// whose rollup tables are still empty.
+    pub fn backfill_rollups_if_needed(pool: &DbPool) {
+        let conn = match pool.get() {
+            Ok(c) => c,
+            Err(e) => {
+                warn!("Failed to get DB connection for rollup backfill: {}", e);
+                return;
+            }
+        };
+        let needs_backfill: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM query_log) AND NOT EXISTS(SELECT 1 FROM stats_hourly)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if !needs_backfill {
+            return;
+        }
+        drop(conn);
+        Self::rebuild_rollups(pool);
+    }
+
+    /// Rebuild all rollup tables from `query_log` in a single transaction.
+    pub fn rebuild_rollups(pool: &DbPool) {
+        let mut conn = match pool.get() {
+            Ok(c) => c,
+            Err(e) => {
+                warn!("Failed to get DB connection for rollup rebuild: {}", e);
+                return;
+            }
+        };
+        let tx = match conn.transaction() {
+            Ok(t) => t,
+            Err(e) => {
+                warn!("Failed to start rollup rebuild transaction: {}", e);
+                return;
+            }
+        };
+        let result = tx.execute_batch(
+            "DELETE FROM stats_hourly;
+             DELETE FROM stats_clients_daily;
+             DELETE FROM stats_blocked_domains_daily;
+             DELETE FROM stats_resolvers_daily;
+
+             INSERT INTO stats_hourly (hour_unix, total, blocked, allowed, rewritten, forwarded)
+             SELECT (unixepoch(timestamp) / 3600) * 3600,
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN action = 'blocked' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN action = 'allowed' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN action = 'rewritten' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN action = 'forwarded' THEN 1 ELSE 0 END), 0)
+             FROM query_log
+             GROUP BY 1;
+
+             INSERT INTO stats_clients_daily (day_unix, client_ip, count)
+             SELECT (unixepoch(timestamp) / 86400) * 86400, client_ip, COUNT(*)
+             FROM query_log
+             GROUP BY 1, 2;
+
+             INSERT INTO stats_blocked_domains_daily (day_unix, domain, count)
+             SELECT (unixepoch(timestamp) / 86400) * 86400, domain, COUNT(*)
+             FROM query_log
+             WHERE action = 'blocked'
+             GROUP BY 1, 2;
+
+             INSERT INTO stats_resolvers_daily (day_unix, resolver, count, sum_latency_us, min_latency_us, max_latency_us, latency_count)
+             SELECT (unixepoch(timestamp) / 86400) * 86400,
+                    resolver,
+                    COUNT(*),
+                    COALESCE(SUM(latency_us), 0),
+                    MIN(latency_us),
+                    MAX(latency_us),
+                    COUNT(latency_us)
+             FROM query_log
+             WHERE resolver IS NOT NULL AND resolver != ''
+             GROUP BY 1, 2;",
+        );
+        match result {
+            Ok(()) => {
+                if let Err(e) = tx.commit() {
+                    warn!("Failed to commit rollup rebuild: {}", e);
+                }
+            }
+            Err(e) => {
+                warn!("Failed to rebuild stats rollups: {}", e);
+            }
+        }
+    }
+
     fn flush_entries_with_prune(
         pool: &DbPool,
         entries: Vec<QueryEntry>,
@@ -300,8 +392,32 @@ impl QueryLog {
             }
         };
 
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let hour_unix = (now_unix / 3600) * 3600;
+        let day_unix = (now_unix / 86_400) * 86_400;
+
+        let mut total_delta: i64 = 0;
+        let mut blocked_delta: i64 = 0;
+        let mut allowed_delta: i64 = 0;
+        let mut rewritten_delta: i64 = 0;
+        let mut forwarded_delta: i64 = 0;
+        let mut client_counts: HashMap<String, i64> = HashMap::new();
+        let mut blocked_counts: HashMap<String, i64> = HashMap::new();
+        #[derive(Default)]
+        struct ResolverAgg {
+            count: i64,
+            sum_us: i64,
+            min_us: Option<i64>,
+            max_us: Option<i64>,
+            latency_count: i64,
+        }
+        let mut resolver_aggs: HashMap<String, ResolverAgg> = HashMap::new();
+
         match tx.prepare(
-            "INSERT INTO query_log (timestamp, client_ip, domain, query_type, action, resolver, latency_us) VALUES (datetime('now'), ?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO query_log (timestamp, client_ip, domain, query_type, action, resolver, latency_us) VALUES (datetime(?1, 'unixepoch'), ?2, ?3, ?4, ?5, ?6, ?7)",
         ) {
             Ok(mut stmt) => {
                 for entry in entries {
@@ -309,6 +425,7 @@ impl QueryLog {
                     let query_type_str = entry.query_type.to_string();
                     let ip_str = entry.client_ip.to_string();
                     if let Err(e) = stmt.execute(rusqlite::params![
+                        now_unix,
                         ip_str,
                         entry.domain,
                         query_type_str,
@@ -317,6 +434,31 @@ impl QueryLog {
                         entry.latency_us
                     ]) {
                         warn!("Failed to insert query log entry: {}", e);
+                        continue;
+                    }
+                    total_delta += 1;
+                    match entry.action {
+                        QueryAction::Blocked => {
+                            blocked_delta += 1;
+                            *blocked_counts.entry(entry.domain).or_default() += 1;
+                        }
+                        QueryAction::Allowed => allowed_delta += 1,
+                        QueryAction::Rewritten => rewritten_delta += 1,
+                        QueryAction::Forwarded => forwarded_delta += 1,
+                    }
+                    *client_counts.entry(ip_str).or_default() += 1;
+                    if let Some(resolver) = entry.resolver
+                        && !resolver.is_empty()
+                    {
+                        let agg = resolver_aggs.entry(resolver).or_default();
+                        agg.count += 1;
+                        if let Some(lat) = entry.latency_us {
+                            let lat = lat as i64;
+                            agg.sum_us = agg.sum_us.saturating_add(lat);
+                            agg.latency_count += 1;
+                            agg.min_us = Some(agg.min_us.map_or(lat, |m| m.min(lat)));
+                            agg.max_us = Some(agg.max_us.map_or(lat, |m| m.max(lat)));
+                        }
                     }
                 }
             }
@@ -326,11 +468,115 @@ impl QueryLog {
             }
         }
 
+        if total_delta > 0 {
+            if let Err(e) = tx.execute(
+                "INSERT INTO stats_hourly (hour_unix, total, blocked, allowed, rewritten, forwarded)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(hour_unix) DO UPDATE SET
+                     total = total + excluded.total,
+                     blocked = blocked + excluded.blocked,
+                     allowed = allowed + excluded.allowed,
+                     rewritten = rewritten + excluded.rewritten,
+                     forwarded = forwarded + excluded.forwarded",
+                rusqlite::params![
+                    hour_unix,
+                    total_delta,
+                    blocked_delta,
+                    allowed_delta,
+                    rewritten_delta,
+                    forwarded_delta
+                ],
+            ) {
+                warn!("Failed to update stats_hourly: {}", e);
+            }
+
+            if let Ok(mut stmt) = tx.prepare(
+                "INSERT INTO stats_clients_daily (day_unix, client_ip, count)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(day_unix, client_ip) DO UPDATE SET count = count + excluded.count",
+            ) {
+                for (ip, count) in client_counts {
+                    if let Err(e) = stmt.execute(rusqlite::params![day_unix, ip, count]) {
+                        warn!("Failed to update stats_clients_daily: {}", e);
+                    }
+                }
+            }
+
+            if !blocked_counts.is_empty()
+                && let Ok(mut stmt) = tx.prepare(
+                    "INSERT INTO stats_blocked_domains_daily (day_unix, domain, count)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(day_unix, domain) DO UPDATE SET count = count + excluded.count",
+                )
+            {
+                for (domain, count) in blocked_counts {
+                    if let Err(e) = stmt.execute(rusqlite::params![day_unix, domain, count]) {
+                        warn!("Failed to update stats_blocked_domains_daily: {}", e);
+                    }
+                }
+            }
+
+            if !resolver_aggs.is_empty()
+                && let Ok(mut stmt) = tx.prepare(
+                    "INSERT INTO stats_resolvers_daily (day_unix, resolver, count, sum_latency_us, min_latency_us, max_latency_us, latency_count)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(day_unix, resolver) DO UPDATE SET
+                         count = count + excluded.count,
+                         sum_latency_us = sum_latency_us + excluded.sum_latency_us,
+                         latency_count = latency_count + excluded.latency_count,
+                         min_latency_us = CASE
+                             WHEN stats_resolvers_daily.min_latency_us IS NULL THEN excluded.min_latency_us
+                             WHEN excluded.min_latency_us IS NULL THEN stats_resolvers_daily.min_latency_us
+                             ELSE MIN(stats_resolvers_daily.min_latency_us, excluded.min_latency_us)
+                         END,
+                         max_latency_us = CASE
+                             WHEN stats_resolvers_daily.max_latency_us IS NULL THEN excluded.max_latency_us
+                             WHEN excluded.max_latency_us IS NULL THEN stats_resolvers_daily.max_latency_us
+                             ELSE MAX(stats_resolvers_daily.max_latency_us, excluded.max_latency_us)
+                         END",
+                )
+            {
+                for (resolver, agg) in resolver_aggs {
+                    if let Err(e) = stmt.execute(rusqlite::params![
+                        day_unix,
+                        resolver,
+                        agg.count,
+                        agg.sum_us,
+                        agg.min_us,
+                        agg.max_us,
+                        agg.latency_count
+                    ]) {
+                        warn!("Failed to update stats_resolvers_daily: {}", e);
+                    }
+                }
+            }
+        }
+
         if let Err(e) = tx.commit() {
             warn!("Failed to commit query log batch: {}", e);
         }
 
         if should_prune && retention_days > 0 {
+            let cutoff_unix =
+                now_unix.saturating_sub((retention_days as i64).saturating_mul(86_400));
+            let cutoff_hour = (cutoff_unix / 3600) * 3600;
+            let cutoff_day = (cutoff_unix / 86_400) * 86_400;
+            let _ = conn.execute(
+                "DELETE FROM stats_hourly WHERE hour_unix < ?1",
+                rusqlite::params![cutoff_hour],
+            );
+            let _ = conn.execute(
+                "DELETE FROM stats_clients_daily WHERE day_unix < ?1",
+                rusqlite::params![cutoff_day],
+            );
+            let _ = conn.execute(
+                "DELETE FROM stats_blocked_domains_daily WHERE day_unix < ?1",
+                rusqlite::params![cutoff_day],
+            );
+            let _ = conn.execute(
+                "DELETE FROM stats_resolvers_daily WHERE day_unix < ?1",
+                rusqlite::params![cutoff_day],
+            );
             match conn.execute(
                 "DELETE FROM query_log WHERE timestamp < datetime('now', ?1)",
                 rusqlite::params![format!("-{} days", retention_days)],
@@ -357,7 +603,7 @@ impl QueryLog {
         }
     }
 
-    /// Get aggregate stats from the database.
+    /// Get aggregate stats from the pre-aggregated rollup tables.
     pub fn get_stats(pool: &DbPool, limit: i64) -> StatsSummary {
         let conn = match pool.get() {
             Ok(c) => c,
@@ -369,7 +615,6 @@ impl QueryLog {
                     rewritten: 0,
                     forwarded: 0,
                     top_clients: vec![],
-                    top_domains: vec![],
                     top_blocked_domains: vec![],
                     upstream_stats: vec![],
                 };
@@ -379,19 +624,19 @@ impl QueryLog {
         let (total, blocked, allowed, rewritten, forwarded): (u64, u64, u64, u64, u64) = conn
             .query_row(
                 "SELECT
-                    COUNT(*),
-                    COALESCE(SUM(CASE WHEN action = 'blocked' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN action = 'allowed' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN action = 'rewritten' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN action = 'forwarded' THEN 1 ELSE 0 END), 0)
-                 FROM query_log",
+                    COALESCE(SUM(total), 0),
+                    COALESCE(SUM(blocked), 0),
+                    COALESCE(SUM(allowed), 0),
+                    COALESCE(SUM(rewritten), 0),
+                    COALESCE(SUM(forwarded), 0)
+                 FROM stats_hourly",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .unwrap_or((0, 0, 0, 0, 0));
 
         let top_clients: Vec<ClientCount> = match conn.prepare(
-            "SELECT client_ip, COUNT(*) as cnt FROM query_log GROUP BY client_ip ORDER BY cnt DESC LIMIT ?1",
+            "SELECT client_ip, SUM(count) as cnt FROM stats_clients_daily GROUP BY client_ip ORDER BY cnt DESC LIMIT ?1",
         ) {
             Ok(mut stmt) => stmt
                 .query_map(rusqlite::params![limit], |row| {
@@ -405,24 +650,8 @@ impl QueryLog {
             Err(_) => vec![],
         };
 
-        let top_domains: Vec<DomainCount> = match conn.prepare(
-            "SELECT domain, COUNT(*) as cnt FROM query_log GROUP BY domain ORDER BY cnt DESC LIMIT ?1",
-        ) {
-            Ok(mut stmt) => stmt
-                .query_map(rusqlite::params![limit], |row| {
-                    Ok(DomainCount {
-                        domain: row.get(0)?,
-                        count: row.get(1)?,
-                    })
-                })
-                .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                .unwrap_or_default(),
-            Err(_) => vec![],
-        };
-
-        // Top blocked domains
         let top_blocked_domains: Vec<DomainCount> = match conn.prepare(
-            "SELECT domain, COUNT(*) as cnt FROM query_log WHERE action = 'blocked' GROUP BY domain ORDER BY cnt DESC LIMIT ?1",
+            "SELECT domain, SUM(count) as cnt FROM stats_blocked_domains_daily GROUP BY domain ORDER BY cnt DESC LIMIT ?1",
         ) {
             Ok(mut stmt) => stmt
                 .query_map(rusqlite::params![limit], |row| {
@@ -436,9 +665,18 @@ impl QueryLog {
             Err(_) => vec![],
         };
 
-        // Upstream stats
         let upstream_stats: Vec<UpstreamStats> = match conn.prepare(
-            "SELECT resolver, COUNT(*), CAST(AVG(latency_us) AS INTEGER), MIN(latency_us), MAX(latency_us) FROM query_log WHERE resolver IS NOT NULL AND resolver != '' GROUP BY resolver ORDER BY COUNT(*) DESC",
+            "SELECT resolver,
+                    SUM(count),
+                    CASE WHEN SUM(latency_count) > 0
+                         THEN CAST(SUM(sum_latency_us) / SUM(latency_count) AS INTEGER)
+                         ELSE 0
+                    END,
+                    COALESCE(MIN(min_latency_us), 0),
+                    COALESCE(MAX(max_latency_us), 0)
+             FROM stats_resolvers_daily
+             GROUP BY resolver
+             ORDER BY SUM(count) DESC",
         ) {
             Ok(mut stmt) => stmt
                 .query_map([], |row| {
@@ -462,7 +700,6 @@ impl QueryLog {
             rewritten,
             forwarded,
             top_clients,
-            top_domains,
             top_blocked_domains,
             upstream_stats,
         }
@@ -483,11 +720,9 @@ impl QueryLog {
             Err(_) => return vec![],
         };
         let retained_start = if retention_days == 0 {
-            conn.query_row(
-                "SELECT MIN(unixepoch(timestamp)) FROM query_log",
-                [],
-                |row| row.get::<_, Option<i64>>(0),
-            )
+            conn.query_row("SELECT MIN(hour_unix) FROM stats_hourly", [], |row| {
+                row.get::<_, Option<i64>>(0)
+            })
             .ok()
             .flatten()
             .unwrap_or(end_unix.saturating_sub(POINTS))
@@ -500,21 +735,22 @@ impl QueryLog {
             end_unix.saturating_sub((requested_days as i64).saturating_mul(DAY_SECS))
         };
         let start_unix = requested_start.max(retained_start);
+        let start_hour = (start_unix / 3600) * 3600;
         let span_secs = end_unix.saturating_sub(start_unix);
         let bucket_secs = (span_secs.saturating_add(POINTS - 1) / POINTS).max(1);
         let mut buckets = vec![(0_u64, 0_u64, 0_u64); POINTS as usize];
 
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT MIN((unixepoch(timestamp) - ?1) / ?2, ?4),
-                    COUNT(*),
-                    COALESCE(SUM(action = 'blocked'), 0),
-                    COALESCE(SUM(action = 'forwarded'), 0)
-             FROM query_log
-             WHERE timestamp >= datetime(?1, 'unixepoch')
-               AND timestamp <= datetime(?3, 'unixepoch')
+            "SELECT MIN(MAX(hour_unix - ?1, 0) / ?2, ?5),
+                    COALESCE(SUM(total), 0),
+                    COALESCE(SUM(blocked), 0),
+                    COALESCE(SUM(forwarded), 0)
+             FROM stats_hourly
+             WHERE hour_unix >= ?4
+               AND hour_unix <= ?3
              GROUP BY 1",
         ) && let Ok(rows) = stmt.query_map(
-            rusqlite::params![start_unix, bucket_secs, end_unix, POINTS - 1],
+            rusqlite::params![start_unix, bucket_secs, end_unix, start_hour, POINTS - 1],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -573,17 +809,35 @@ impl QueryLog {
         }
     }
 
-    /// Clear all query logs.
+    /// Clear all query logs and pre-aggregated rollup tables.
     pub fn clear(pool: &DbPool) {
-        let conn = match pool.get() {
+        let mut conn = match pool.get() {
             Ok(c) => c,
             Err(_) => return,
         };
-        match conn.execute("DELETE FROM query_log", []) {
-            Ok(deleted) => Self::compact_after_delete(&conn, deleted),
-            Err(e) => warn!("Failed to clear query log: {}", e),
-        }
-        let _ = conn.execute("DELETE FROM sqlite_sequence WHERE name='query_log'", []);
+        let deleted = match conn.transaction() {
+            Ok(tx) => {
+                let _ = tx.execute("DELETE FROM stats_hourly", []);
+                let _ = tx.execute("DELETE FROM stats_clients_daily", []);
+                let _ = tx.execute("DELETE FROM stats_blocked_domains_daily", []);
+                let _ = tx.execute("DELETE FROM stats_resolvers_daily", []);
+                let deleted = match tx.execute("DELETE FROM query_log", []) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        warn!("Failed to clear query log: {}", e);
+                        0
+                    }
+                };
+                let _ = tx.execute("DELETE FROM sqlite_sequence WHERE name='query_log'", []);
+                let _ = tx.commit();
+                deleted
+            }
+            Err(e) => {
+                warn!("Failed to start transaction to clear query log: {}", e);
+                0
+            }
+        };
+        Self::compact_after_delete(&conn, deleted);
     }
 }
 
@@ -670,6 +924,7 @@ mod tests {
             .expect("insert query log row");
         }
 
+        QueryLog::backfill_rollups_if_needed(&pool);
         let stats = QueryLog::get_stats(&pool, 10);
 
         assert_eq!(stats.total_queries, 5);
@@ -700,6 +955,7 @@ mod tests {
             .expect("insert trend row");
         }
 
+        QueryLog::rebuild_rollups(&pool);
         let trend = QueryLog::get_query_trend(&pool, 1_704_067_320, 30, 1);
 
         assert_eq!(trend.len(), 40);
@@ -769,7 +1025,7 @@ mod tests {
     }
 
     #[test]
-    fn query_log_stats_indexes_are_created() {
+    fn query_log_keeps_only_timestamp_index_and_rollup_tables_exist() {
         let pool = test_pool();
         let conn = pool.get().expect("test db connection");
         let mut stmt = conn
@@ -781,8 +1037,69 @@ mod tests {
             .filter_map(|row| row.ok())
             .collect();
 
-        assert!(indexes.contains("idx_query_log_domain"));
-        assert!(indexes.contains("idx_query_log_action_domain"));
-        assert!(indexes.contains("idx_query_log_resolver"));
+        assert!(indexes.contains("idx_query_log_timestamp"));
+        assert!(!indexes.contains("idx_query_log_domain"));
+        assert!(!indexes.contains("idx_query_log_action_domain"));
+        assert!(!indexes.contains("idx_query_log_resolver"));
+
+        for table in [
+            "stats_hourly",
+            "stats_clients_daily",
+            "stats_blocked_domains_daily",
+            "stats_resolvers_daily",
+        ] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    rusqlite::params![table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "missing rollup table {table}");
+        }
+    }
+
+    #[test]
+    fn flush_updates_rollups_incrementally() {
+        let pool = test_pool();
+        let entries = vec![
+            QueryEntry {
+                client_ip: "10.0.0.1".parse().unwrap(),
+                domain: "ads.example".to_string(),
+                query_type: RecordType::A,
+                action: QueryAction::Blocked,
+                resolver: None,
+                latency_us: None,
+            },
+            QueryEntry {
+                client_ip: "10.0.0.1".parse().unwrap(),
+                domain: "ok.example".to_string(),
+                query_type: RecordType::A,
+                action: QueryAction::Forwarded,
+                resolver: Some("1.1.1.1:53".to_string()),
+                latency_us: Some(200),
+            },
+            QueryEntry {
+                client_ip: "10.0.0.2".parse().unwrap(),
+                domain: "ok2.example".to_string(),
+                query_type: RecordType::AAAA,
+                action: QueryAction::Forwarded,
+                resolver: Some("1.1.1.1:53".to_string()),
+                latency_us: Some(400),
+            },
+        ];
+        QueryLog::flush_entries(&pool, entries, 30);
+
+        let stats = QueryLog::get_stats(&pool, 10);
+        assert_eq!(stats.total_queries, 3);
+        assert_eq!(stats.blocked, 1);
+        assert_eq!(stats.forwarded, 2);
+        assert_eq!(stats.top_clients[0].ip, "10.0.0.1");
+        assert_eq!(stats.top_clients[0].count, 2);
+        assert_eq!(stats.top_blocked_domains[0].domain, "ads.example");
+        assert_eq!(stats.upstream_stats[0].resolver, "1.1.1.1:53");
+        assert_eq!(stats.upstream_stats[0].avg_latency_us, 300);
+        assert_eq!(stats.upstream_stats[0].min_latency_us, 200);
+        assert_eq!(stats.upstream_stats[0].max_latency_us, 400);
     }
 }

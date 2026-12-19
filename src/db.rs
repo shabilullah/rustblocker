@@ -149,11 +149,41 @@ fn init_schema(conn: &rusqlite::Connection) -> Result<(), DbError> {
             latency_us INTEGER
         );
         CREATE INDEX IF NOT EXISTS idx_query_log_timestamp ON query_log(timestamp);
-        CREATE INDEX IF NOT EXISTS idx_query_log_client_ip ON query_log(client_ip);
-        CREATE INDEX IF NOT EXISTS idx_query_log_action ON query_log(action);
-        CREATE INDEX IF NOT EXISTS idx_query_log_domain ON query_log(domain);
-        CREATE INDEX IF NOT EXISTS idx_query_log_action_domain ON query_log(action, domain);
-        CREATE INDEX IF NOT EXISTS idx_query_log_resolver ON query_log(resolver);",
+        DROP INDEX IF EXISTS idx_query_log_client_ip;
+        DROP INDEX IF EXISTS idx_query_log_action;
+        DROP INDEX IF EXISTS idx_query_log_domain;
+        DROP INDEX IF EXISTS idx_query_log_action_domain;
+        DROP INDEX IF EXISTS idx_query_log_resolver;
+        CREATE TABLE IF NOT EXISTS stats_hourly (
+            hour_unix INTEGER PRIMARY KEY,
+            total INTEGER NOT NULL DEFAULT 0,
+            blocked INTEGER NOT NULL DEFAULT 0,
+            allowed INTEGER NOT NULL DEFAULT 0,
+            rewritten INTEGER NOT NULL DEFAULT 0,
+            forwarded INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS stats_clients_daily (
+            day_unix INTEGER NOT NULL,
+            client_ip TEXT NOT NULL,
+            count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (day_unix, client_ip)
+        );
+        CREATE TABLE IF NOT EXISTS stats_blocked_domains_daily (
+            day_unix INTEGER NOT NULL,
+            domain TEXT NOT NULL,
+            count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (day_unix, domain)
+        );
+        CREATE TABLE IF NOT EXISTS stats_resolvers_daily (
+            day_unix INTEGER NOT NULL,
+            resolver TEXT NOT NULL,
+            count INTEGER NOT NULL DEFAULT 0,
+            sum_latency_us INTEGER NOT NULL DEFAULT 0,
+            min_latency_us INTEGER,
+            max_latency_us INTEGER,
+            latency_count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (day_unix, resolver)
+        );",
     )?;
     // Migration: add columns that may be missing in databases created by older versions.
     // CREATE TABLE IF NOT EXISTS won't alter existing tables, so we do it explicitly.

@@ -292,6 +292,7 @@ async fn run_server(cli: Cli) -> Result<()> {
         .parse()
         .unwrap_or(30);
     let retention = Arc::new(AtomicU64::new(retention_days));
+    QueryLog::backfill_rollups_if_needed(&pool);
     let (query_log, log_handle) = QueryLog::new(pool.clone(), retention);
 
     let sinkhole_ipv4_str = get_setting_string(&settings, "sinkhole_ipv4");
